@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import os
 import re
+import socket
 import sys
 import time
 from contextlib import asynccontextmanager
@@ -19,28 +21,175 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 
-try:
-    import api_server as _legacy_api_server
-    _DEFAULT_INFLUX_URL = getattr(
-        _legacy_api_server,
-        "INFLUX_URL",
-        "http://10.9.0.9:8008/api/v2/write?org=main&bucket=telegraf&precision=s",
-    )
-    _DEFAULT_INFLUX_TOKEN = getattr(_legacy_api_server, "INFLUX_TOKEN", "")
-    _DEFAULT_HOST_NAME = getattr(_legacy_api_server, "HOST_NAME", "10.9.0.32")
-except ImportError:
-    _DEFAULT_INFLUX_URL = "http://10.9.0.9:8008/api/v2/write?org=main&bucket=telegraf&precision=s"
-    _DEFAULT_INFLUX_TOKEN = ""
-    _DEFAULT_HOST_NAME = "10.9.0.32"
+
+def _read_secret(env_var: str, file_env_var: str) -> str:
+    """Read a secret from a file env var (takes precedence) or direct env var."""
+    file_path = os.getenv(file_env_var, "").strip()
+    if file_path:
+        try:
+            return Path(file_path).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            print(
+                f"Secret file error ({file_env_var}): {_format_exception_detail(exc)}",
+                file=sys.stderr,
+            )
+            return ""
+    return os.getenv(env_var, "").strip()
+
+
+def _format_exception_detail(exc: Exception) -> str:
+    """Format an exception with its class name and repr even when str(exc) is empty."""
+    exc_type = type(exc).__name__
+    exc_repr = repr(exc)
+    if exc_repr.startswith(f"{exc_type}("):
+        return exc_repr
+    return f"{exc_type}: {exc_repr}"
+
+
+def _load_telemetry_config() -> tuple[str, str, str]:
+    influx_url = os.getenv("INFLUX_URL", "").strip()
+    influx_token = _read_secret("INFLUX_TOKEN", "INFLUX_TOKEN_FILE")
+    host_name = os.getenv("HOST_NAME", "").strip() or socket.gethostname() or "unknown"
+    return influx_url, influx_token, host_name
+
+
+def _load_metrics_token() -> str:
+    return _read_secret("METRICS_TOKEN", "METRICS_TOKEN_FILE")
 
 
 UPSTREAM_URL = os.getenv("LLAMA_SERVER_URL", "http://127.0.0.1:18080").rstrip("/")
 REQUEST_TIMEOUT_SECONDS = max(1.0, float(os.getenv("REQUEST_TIMEOUT_SECONDS", "300")))
 MAX_CONCURRENT_INFERENCE = max(1, int(os.getenv("MAX_CONCURRENT_INFERENCE", "64")))
 INFERENCE_QUEUE_TIMEOUT = max(0.1, float(os.getenv("INFERENCE_QUEUE_TIMEOUT", "10.0")))
-INFLUX_URL = os.getenv("INFLUX_URL", _DEFAULT_INFLUX_URL)
-INFLUX_TOKEN = os.getenv("INFLUX_TOKEN", _DEFAULT_INFLUX_TOKEN)
-HOST_NAME = os.getenv("HOST_NAME", _DEFAULT_HOST_NAME)
+INFLUX_URL, INFLUX_TOKEN, HOST_NAME = _load_telemetry_config()
+METRICS_TOKEN = _load_metrics_token()
+
+UPSTREAM_LATENCY_BUCKETS: tuple[float, ...] = (
+    0.05,
+    0.1,
+    0.25,
+    0.5,
+    1.0,
+    2.5,
+    5.0,
+    10.0,
+    30.0,
+    60.0,
+    120.0,
+    300.0,
+)
+
+
+def _escape_prom_label(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+class MetricsRegistry:
+    """In-memory Prometheus text exposition metrics without external dependencies."""
+
+    def __init__(self, buckets: tuple[float, ...] = UPSTREAM_LATENCY_BUCKETS) -> None:
+        self._buckets = tuple(sorted(buckets))
+        self._requests_total: dict[tuple[str, str], int] = {}
+        self._probe_requests_total: dict[str, int] = {}
+        self._telemetry_errors_total: dict[str, int] = {}
+        self.inflight_requests: int = 0
+        self.waiting_requests: int = 0
+        self._latency_bucket_counts: list[int] = [0] * len(self._buckets)
+        self._latency_count: int = 0
+        self._latency_sum: float = 0.0
+
+    def inc_request(self, route: str, status: int) -> None:
+        key = (route, str(status))
+        self._requests_total[key] = self._requests_total.get(key, 0) + 1
+
+    def inc_probe_request(self, status: int) -> None:
+        key = str(status)
+        self._probe_requests_total[key] = self._probe_requests_total.get(key, 0) + 1
+
+    def inc_telemetry_error(self, error_type: str) -> None:
+        self._telemetry_errors_total[error_type] = (
+            self._telemetry_errors_total.get(error_type, 0) + 1
+        )
+
+    def observe_upstream_latency(self, seconds: float) -> None:
+        value = max(0.0, float(seconds))
+        self._latency_count += 1
+        self._latency_sum += value
+        for idx, bound in enumerate(self._buckets):
+            if value <= bound:
+                self._latency_bucket_counts[idx] += 1
+
+    def render_prometheus(self) -> str:
+        lines: list[str] = []
+
+        lines.append("# HELP clef_requests_total Total non-probe HTTP requests by route and status.")
+        lines.append("# TYPE clef_requests_total counter")
+        for (route, status), count in sorted(self._requests_total.items()):
+            lines.append(
+                f'clef_requests_total{{route="{_escape_prom_label(route)}",status="{_escape_prom_label(status)}"}} {count}'
+            )
+
+        lines.append("# HELP clef_inflight_requests Number of inference requests currently executing upstream.")
+        lines.append("# TYPE clef_inflight_requests gauge")
+        lines.append(f"clef_inflight_requests {self.inflight_requests}")
+
+        lines.append("# HELP clef_waiting_requests Number of inference requests waiting for an inference slot.")
+        lines.append("# TYPE clef_waiting_requests gauge")
+        lines.append(f"clef_waiting_requests {self.waiting_requests}")
+
+        lines.append("# HELP clef_upstream_latency_seconds Upstream inference request latency in seconds.")
+        lines.append("# TYPE clef_upstream_latency_seconds histogram")
+        for bound, count in zip(self._buckets, self._latency_bucket_counts):
+            lines.append(f'clef_upstream_latency_seconds_bucket{{le="{bound}"}} {count}')
+        lines.append(f'clef_upstream_latency_seconds_bucket{{le="+Inf"}} {self._latency_count}')
+        lines.append(f"clef_upstream_latency_seconds_sum {self._latency_sum:.6f}")
+        lines.append(f"clef_upstream_latency_seconds_count {self._latency_count}")
+
+        lines.append("# HELP clef_telemetry_errors_total Total telemetry delivery failures by error type.")
+        lines.append("# TYPE clef_telemetry_errors_total counter")
+        for err_type, count in sorted(self._telemetry_errors_total.items()):
+            lines.append(
+                f'clef_telemetry_errors_total{{type="{_escape_prom_label(err_type)}"}} {count}'
+            )
+
+        lines.append("# HELP clef_probe_requests_total Total probe inference requests by status.")
+        lines.append("# TYPE clef_probe_requests_total counter")
+        for status, count in sorted(self._probe_requests_total.items()):
+            lines.append(
+                f'clef_probe_requests_total{{status="{_escape_prom_label(status)}"}} {count}'
+            )
+
+        return "\n".join(lines) + "\n"
+
+
+def _validate_utf8_payload(value: Any) -> None:
+    """Ensure all string keys and values in a JSON-like payload can be encoded as UTF-8."""
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            current.encode("utf-8")
+        elif isinstance(current, dict):
+            for key, item in current.items():
+                if isinstance(key, str):
+                    key.encode("utf-8")
+                stack.append(item)
+        elif isinstance(current, (list, tuple)):
+            stack.extend(current)
+
+
+def _sanitize_utf8(value: Any) -> Any:
+    """Replace unencodable surrogate code points so error responses can be serialized."""
+    if isinstance(value, str):
+        return value.encode("utf-8", errors="replace").decode("utf-8")
+    if isinstance(value, dict):
+        return {
+            (_sanitize_utf8(k) if isinstance(k, str) else k): _sanitize_utf8(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_utf8(item) for item in value]
+    return value
 
 
 def _escape_influx_tag(value: str, max_len: int = 64) -> str:
@@ -64,9 +213,17 @@ async def record_telemetry(
     noul_count: int = 0,
     score_count: int = 0,
     error_type: str | None = None,
+    probe: bool = False,
+    metrics: MetricsRegistry | None = None,
+    influx_url: str | None = None,
+    influx_token: str | None = None,
+    host_name: str | None = None,
 ) -> None:
     """Push inference metrics asynchronously using the shared client."""
-    if not INFLUX_TOKEN or telemetry_client is None:
+    url = (INFLUX_URL if influx_url is None else influx_url).strip()
+    token = (INFLUX_TOKEN if influx_token is None else influx_token).strip()
+    host = (HOST_NAME if host_name is None else host_name).strip() or "unknown"
+    if not url or not token or telemetry_client is None:
         return
     try:
         status_type = (
@@ -74,8 +231,10 @@ async def record_telemetry(
             if status_code < 400
             else ("client_error" if status_code < 500 else "server_error")
         )
-        safe_host = _escape_influx_tag(HOST_NAME)
+        safe_host = _escape_influx_tag(host)
         tags = f"host={safe_host},model=clef-flash,status={status_code},status_type={status_type}"
+        if probe:
+            tags += ",probe=true"
         if error_type:
             safe_err = _escape_influx_tag(error_type, max_len=32)
             tags += f",error_type={safe_err}"
@@ -88,16 +247,28 @@ async def record_telemetry(
             f"score_count={score_count}i"
         )
         line = f"clef_inference,{tags} {fields}"
-        await telemetry_client.post(
-            INFLUX_URL,
+        resp = await telemetry_client.post(
+            url,
             headers={
-                "Authorization": f"Token {INFLUX_TOKEN}",
+                "Authorization": f"Token {token}",
                 "Content-Type": "text/plain; charset=utf-8",
             },
             content=line.encode("utf-8"),
         )
+        if (
+            resp is not None
+            and isinstance(getattr(resp, "status_code", None), int)
+            and resp.status_code >= 400
+        ):
+            if metrics is not None:
+                metrics.inc_telemetry_error(f"HTTP_{resp.status_code}")
+            print(f"Telemetry error: HTTP {resp.status_code}", file=sys.stderr)
     except Exception as exc:
-        print(f"Telemetry error: {exc}", file=sys.stderr)
+        if metrics is not None:
+            metrics.inc_telemetry_error(type(exc).__name__)
+        print(f"Telemetry error: {_format_exception_detail(exc)}", file=sys.stderr)
+
+
 ACME_CHALLENGE_DIR = Path(
     os.getenv("ACME_CHALLENGE_DIR", "/acme-root/.well-known/acme-challenge")
 )
@@ -251,6 +422,12 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    influx_url, influx_token, host_name = _load_telemetry_config()
+    app.state.influx_url = influx_url
+    app.state.influx_token = influx_token
+    app.state.host_name = host_name
+    app.state.metrics_token = _load_metrics_token()
+    app.state.metrics = MetricsRegistry()
     app.state.http = httpx.AsyncClient(
         base_url=UPSTREAM_URL,
         timeout=httpx.Timeout(REQUEST_TIMEOUT_SECONDS, connect=5.0, pool=10.0),
@@ -295,6 +472,7 @@ app = FastAPI(
     servers=[{"url": "/", "description": "Current host"}],
     lifespan=lifespan,
 )
+app.state.metrics = MetricsRegistry()
 app.add_middleware(SecurityHeadersMiddleware)
 
 
@@ -334,16 +512,44 @@ app.add_middleware(
 
 
 @app.exception_handler(RequestValidationError)
-async def validation_error_handler(_: Request, exc: RequestValidationError):
+async def validation_error_handler(request: Request, exc: RequestValidationError):
+    metrics: MetricsRegistry | None = getattr(request.app.state, "metrics", None)
+    if metrics is not None and request.url.path == "/v1/systemone":
+        if request.headers.get("x-clef-probe", "").strip() == "1":
+            metrics.inc_probe_request(422)
+        else:
+            metrics.inc_request("/v1/systemone", 422)
+    details = exc.errors()
+    try:
+        _validate_utf8_payload(details)
+    except UnicodeEncodeError:
+        details = _sanitize_utf8(details)
     return JSONResponse(
         status_code=422,
         content={
             "error": {
                 "code": "validation_error",
                 "message": "Request body failed validation.",
-                "details": exc.errors(),
+                "details": details,
             }
         },
+    )
+
+
+@app.get("/metrics", include_in_schema=False)
+async def metrics_endpoint(request: Request) -> PlainTextResponse:
+    expected_token = getattr(request.app.state, "metrics_token", METRICS_TOKEN)
+    provided_token = request.headers.get("x-clef-metrics-token", "")
+    if not expected_token or not hmac.compare_digest(
+        provided_token.encode("utf-8"),
+        expected_token.encode("utf-8"),
+    ):
+        raise HTTPException(status_code=404, detail="Not Found")
+    metrics: MetricsRegistry = getattr(request.app.state, "metrics", None) or MetricsRegistry()
+    return PlainTextResponse(
+        content=metrics.render_prometheus(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+        headers={"Cache-Control": "no-store"},
     )
 
 
@@ -355,19 +561,26 @@ async def validation_error_handler(_: Request, exc: RequestValidationError):
     responses={503: {"description": "Model backend is unavailable."}},
 )
 async def health(request: Request) -> HealthResponse:
+    metrics: MetricsRegistry | None = getattr(request.app.state, "metrics", None)
     health_client = getattr(request.app.state, "health_http", request.app.state.http)
     try:
         upstream = await health_client.get("/health", timeout=2.0)
     except httpx.HTTPError as exc:
+        if metrics is not None:
+            metrics.inc_request("/health", 503)
         raise HTTPException(
             status_code=503,
             detail={"status": "unavailable", "component": "model"},
         ) from exc
     if upstream.status_code != 200:
+        if metrics is not None:
+            metrics.inc_request("/health", 503)
         raise HTTPException(
             status_code=503,
             detail={"status": "unavailable", "component": "model"},
         )
+    if metrics is not None:
+        metrics.inc_request("/health", 200)
     return HealthResponse(status="ok")
 
 
@@ -403,13 +616,22 @@ async def systemone(
     background_tasks: BackgroundTasks,
 ) -> Response:
     started_at = time.monotonic()
+    is_probe = request.headers.get("x-clef-probe", "").strip() == "1"
+    metrics: MetricsRegistry | None = getattr(request.app.state, "metrics", None)
     question_counts = {
         "choice_count": sum(q.type == "choice" for q in payload.questions.values()),
         "noul_count": sum(q.type == "noul" for q in payload.questions.values()),
         "score_count": sum(q.type == "score" for q in payload.questions.values()),
     }
 
-    def queue_telemetry(status_code: int, input_tokens: int = 0, error_type: str | None = None):
+    def record_outcome(
+        status_code: int, input_tokens: int = 0, error_type: str | None = None
+    ) -> None:
+        if metrics is not None:
+            if is_probe:
+                metrics.inc_probe_request(status_code)
+            else:
+                metrics.inc_request("/v1/systemone", status_code)
         background_tasks.add_task(
             record_telemetry,
             telemetry_client=getattr(request.app.state, "telemetry_http", None),
@@ -421,81 +643,143 @@ async def systemone(
             noul_count=question_counts["noul_count"],
             score_count=question_counts["score_count"],
             error_type=error_type,
+            probe=is_probe,
+            metrics=metrics,
+            influx_url=getattr(request.app.state, "influx_url", INFLUX_URL),
+            influx_token=getattr(request.app.state, "influx_token", INFLUX_TOKEN),
+            host_name=getattr(request.app.state, "host_name", HOST_NAME),
         )
 
-    semaphore = getattr(request.app.state, "inference_semaphore", None)
-    acquired = False
     try:
-        if semaphore is not None:
+        try:
+            request_body = payload.model_dump(exclude_unset=True)
+            _validate_utf8_payload(request_body)
+        except UnicodeEncodeError:
+            record_outcome(400, error_type="InvalidRequestEncoding")
+            return JSONResponse(
+                content={
+                    "detail": {
+                        "code": "invalid_request_encoding",
+                        "message": "Request contains characters that cannot be encoded as UTF-8.",
+                    }
+                },
+                status_code=400,
+                background=background_tasks,
+            )
+
+        semaphore = getattr(request.app.state, "inference_semaphore", None)
+        acquired = False
+        try:
+            if semaphore is not None:
+                if metrics is not None:
+                    metrics.waiting_requests += 1
+                try:
+                    await asyncio.wait_for(semaphore.acquire(), timeout=INFERENCE_QUEUE_TIMEOUT)
+                    acquired = True
+                except asyncio.TimeoutError:
+                    print(
+                        f"Inference queue full after {round(time.monotonic() - started_at, 3)}s (max={MAX_CONCURRENT_INFERENCE})",
+                        file=sys.stderr,
+                    )
+                    record_outcome(503, error_type="InferenceQueueFull")
+                    return JSONResponse(
+                        content={
+                            "detail": {
+                                "code": "inference_queue_full",
+                                "message": "Inference queue is full; please retry shortly.",
+                            }
+                        },
+                        status_code=503,
+                        headers={"Retry-After": "2"},
+                        background=background_tasks,
+                    )
+                finally:
+                    if metrics is not None:
+                        metrics.waiting_requests -= 1
+
+            if metrics is not None:
+                metrics.inflight_requests += 1
+            upstream_started = time.monotonic()
             try:
-                await asyncio.wait_for(semaphore.acquire(), timeout=INFERENCE_QUEUE_TIMEOUT)
-                acquired = True
-            except asyncio.TimeoutError:
-                print(
-                    f"Inference queue full after {round(time.monotonic() - started_at, 3)}s (max={MAX_CONCURRENT_INFERENCE})",
-                    file=sys.stderr,
+                upstream = await request.app.state.http.post(
+                    "/v1/systemone", json=request_body
                 )
-                queue_telemetry(503, error_type="InferenceQueueFull")
+            except httpx.TimeoutException as exc:
+                print(f"Upstream timeout: {_format_exception_detail(exc)}", file=sys.stderr)
+                record_outcome(504, error_type="ModelTimeout")
                 return JSONResponse(
-                    content={"detail": {"code": "inference_queue_full", "message": "Inference queue is full; please retry shortly."}},
-                    status_code=503,
-                    headers={"Retry-After": "2"},
+                    content={"detail": {"code": "model_timeout", "message": "Model request timed out."}},
+                    status_code=504,
                     background=background_tasks,
                 )
+            except httpx.HTTPError as exc:
+                print(f"Upstream HTTP error: {_format_exception_detail(exc)}", file=sys.stderr)
+                record_outcome(503, error_type="ModelUnavailable")
+                return JSONResponse(
+                    content={"detail": {"code": "model_unavailable", "message": "Model backend is unavailable."}},
+                    status_code=503,
+                    background=background_tasks,
+                )
+            finally:
+                if metrics is not None:
+                    metrics.observe_upstream_latency(time.monotonic() - upstream_started)
+                    metrics.inflight_requests -= 1
+        finally:
+            if acquired and semaphore is not None:
+                semaphore.release()
 
         try:
-            upstream = await request.app.state.http.post(
-                "/v1/systemone", json=payload.model_dump(exclude_unset=True)
-            )
-        except httpx.TimeoutException as exc:
-            print(f"Upstream timeout: {exc}", file=sys.stderr)
-            queue_telemetry(504, error_type="ModelTimeout")
+            result = upstream.json()
+        except ValueError:
+            print(f"Invalid upstream JSON (HTTP {upstream.status_code}): {upstream.text[:200]}", file=sys.stderr)
+            record_outcome(502, error_type="InvalidModelJSON")
             return JSONResponse(
-                content={"detail": {"code": "model_timeout", "message": "Model request timed out."}},
-                status_code=504,
-                background=background_tasks,
-            )
-        except httpx.HTTPError as exc:
-            print(f"Upstream HTTP error: {type(exc).__name__}: {exc}", file=sys.stderr)
-            queue_telemetry(503, error_type="ModelUnavailable")
-            return JSONResponse(
-                content={"detail": {"code": "model_unavailable", "message": "Model backend is unavailable."}},
-                status_code=503,
-                background=background_tasks,
-            )
-    finally:
-        if acquired and semaphore is not None:
-            semaphore.release()
-
-    try:
-        result = upstream.json()
-    except ValueError:
-        print(f"Invalid upstream JSON (HTTP {upstream.status_code}): {upstream.text[:200]}", file=sys.stderr)
-        queue_telemetry(502, error_type="InvalidModelJSON")
-        return JSONResponse(
-            content={"detail": {"code": "invalid_model_response", "message": "Model backend returned invalid JSON."}},
-            status_code=502,
-            background=background_tasks,
-        )
-
-    if upstream.is_success:
-        if not isinstance(result, dict):
-            queue_telemetry(502, error_type="InvalidModelResponse")
-            return JSONResponse(
-                content={"detail": {"code": "invalid_model_response", "message": "Model backend returned an invalid response."}},
+                content={"detail": {"code": "invalid_model_response", "message": "Model backend returned invalid JSON."}},
                 status_code=502,
                 background=background_tasks,
             )
-        result["model"] = "clef-flash"
 
-    out_status = upstream.status_code
-    err_text = upstream.text if not upstream.is_success else ""
-    if out_status >= 500 and "is too large to process" in err_text and "physical batch size" in err_text:
-        out_status = 400
-    if not upstream.is_success and out_status >= 500:
-        print(f"Upstream HTTP {upstream.status_code}: {err_text[:250]}", file=sys.stderr)
+        if upstream.is_success:
+            if not isinstance(result, dict):
+                record_outcome(502, error_type="InvalidModelResponse")
+                return JSONResponse(
+                    content={"detail": {"code": "invalid_model_response", "message": "Model backend returned an invalid response."}},
+                    status_code=502,
+                    background=background_tasks,
+                )
+            result["model"] = "clef-flash"
 
-    input_tokens = result.get("usage", {}).get("input_tokens", 0) if isinstance(result, dict) else 0
-    error_type = None if upstream.is_success else ("BatchSizeExceeded" if out_status == 400 and upstream.status_code >= 500 else f"BackendHTTP_{upstream.status_code}")
-    queue_telemetry(out_status, input_tokens=input_tokens, error_type=error_type)
-    return JSONResponse(content=result, status_code=out_status, background=background_tasks)
+        out_status = upstream.status_code
+        err_text = upstream.text if not upstream.is_success else ""
+        if out_status >= 500 and "is too large to process" in err_text and "physical batch size" in err_text:
+            out_status = 400
+        if not upstream.is_success and out_status >= 500:
+            print(f"Upstream HTTP {upstream.status_code}: {err_text[:250]}", file=sys.stderr)
+
+        usage = result.get("usage") if isinstance(result, dict) else None
+        raw_input_tokens = usage.get("input_tokens", 0) if isinstance(usage, dict) else 0
+        input_tokens = (
+            raw_input_tokens
+            if isinstance(raw_input_tokens, int) and not isinstance(raw_input_tokens, bool)
+            else 0
+        )
+        error_type = (
+            None
+            if upstream.is_success
+            else (
+                "BatchSizeExceeded"
+                if out_status == 400 and upstream.status_code >= 500
+                else f"BackendHTTP_{upstream.status_code}"
+            )
+        )
+        response = JSONResponse(content=result, status_code=out_status, background=background_tasks)
+        record_outcome(out_status, input_tokens=input_tokens, error_type=error_type)
+        return response
+    except Exception as exc:
+        print(f"Unexpected systemone error: {_format_exception_detail(exc)}", file=sys.stderr)
+        record_outcome(500, error_type=type(exc).__name__)
+        return JSONResponse(
+            content={"detail": {"code": "internal_error", "message": "Internal server error."}},
+            status_code=500,
+            background=background_tasks,
+        )
