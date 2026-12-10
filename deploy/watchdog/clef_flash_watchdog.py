@@ -70,6 +70,7 @@ class Config:
     cooldown: int = 900
     restart_limit: int = 3
     grace: int = 900
+    max_loading: int = 1200
 
     @classmethod
     def from_env(cls):
@@ -105,6 +106,7 @@ class Config:
             cooldown=number("CLEF_RESTART_COOLDOWN_SECONDS", cls.cooldown),
             restart_limit=number("CLEF_RESTART_LIMIT_24H", cls.restart_limit, 1),
             grace=number("CLEF_STARTUP_GRACE_SECONDS", cls.grace),
+            max_loading=number("CLEF_MAX_LOADING_SECONDS", cls.max_loading, 1),
         )
 
 
@@ -257,7 +259,7 @@ class State:
     dry_run: bool | None = None
     consecutive_failures: int = 0
     recent_states: list = field(default_factory=list)
-    inference_failed_with_healthy_llama: bool = False
+    loading_since: float | None = None
     live: RestartHistory = field(default_factory=RestartHistory)
     simulated: RestartHistory = field(default_factory=RestartHistory)
     recovery: Recovery | None = None
@@ -266,6 +268,12 @@ class State:
     def load(cls, path):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return cls()
+            if "inference_failed_with_healthy_llama" in data:
+                del data["inference_failed_with_healthy_llama"]
+                # Older rounds did not distinguish direct model and API failures.
+                data["consecutive_failures"] = 0
             data["live"] = RestartHistory(**data["live"])
             data["simulated"] = RestartHistory(**data["simulated"])
             if data["recovery"] is not None:
@@ -283,22 +291,26 @@ class State:
             and type(self.consecutive_failures) is int and self.consecutive_failures >= 0
             and isinstance(self.recent_states, list)
             and all(isinstance(value, str) and value in STATES for value in self.recent_states)
-            and type(self.inference_failed_with_healthy_llama) is bool
+            and (self.loading_since is None or time_value(self.loading_since))
             and self.live.valid() and self.simulated.valid()
             and (self.recovery is None or self.recovery.valid())
         )
 
-    def reset_streak(self):
-        self.consecutive_failures = 0
-        self.inference_failed_with_healthy_llama = False
+    def apply_loading_limit(self, result, now, max_loading, llama):
+        if result != "loading":
+            self.loading_since = None
+            return result
+        # A fresh llama process has its own loading window.
+        if self.loading_since is None or (llama and llama.started_at > self.loading_since):
+            self.loading_since = now
+        return "llama_fail" if now - self.loading_since >= max_loading else "loading"
 
     def record(self, state):
         self.recent_states = (self.recent_states + [state])[-RECENT_ROUNDS:]
         if state in {"llama_fail", "api_fail"}:
             self.consecutive_failures += 1
-            self.inference_failed_with_healthy_llama |= state == "api_fail"
         else:
-            self.reset_streak()
+            self.consecutive_failures = 0
 
 
 def atomic_write(path, content, mode):
@@ -324,14 +336,15 @@ def save_state(path, state):
     atomic_write(path, json.dumps(asdict(state)) + "\n", 0o600)
 
 
-def classify(llama_probe, api_probe, containers, now, grace):
-    if llama_probe.status == 200 and api_probe.inference_ok:
+def classify(llama_probe, llama_inference, api_probe, containers, now, grace):
+    llama_ok = llama_probe.status == 200 and llama_inference.inference_ok
+    if llama_ok and api_probe.inference_ok:
         return "ok"
-    if llama_probe.loading or api_probe.loading:
+    if llama_probe.loading or llama_inference.loading or (not llama_ok and api_probe.loading):
         return "loading"
     if any(container and now - container.started_at < grace for container in containers):
         return "grace"
-    return "api_fail" if llama_probe.status == 200 else "llama_fail"
+    return "api_fail" if llama_ok else "llama_fail"
 
 
 def restart(container):
@@ -352,7 +365,7 @@ def start_recovery(config, state, path, history, result, llama, api, now):
     if llama is None or api is None:
         return "inspect_unavailable", False
 
-    restart_llama = result == "llama_fail" or state.inference_failed_with_healthy_llama
+    restart_llama = result == "llama_fail"
     history.record(now)
     if config.dry_run:
         target = f"{config.llama_name},{config.api_name}" if restart_llama else config.api_name
@@ -492,14 +505,17 @@ def run_round(config):
     state = State.load(path)
     if state.dry_run != config.dry_run:
         state.dry_run = config.dry_run
-        state.reset_streak()
+        state.consecutive_failures = 0
         state.recovery = None
     history = state.simulated if config.dry_run else state.live
     llama_probe = http_probe(f"{config.llama_url}/health", timeout=5)
-    api_probe = None
+    llama_inference = api_probe = None
     if state.recovery is None:
+        payload = json.dumps(SMOKE_PAYLOAD).encode()
+        llama_inference = http_probe(f"{config.llama_url}/v1/systemone", timeout=10,
+                                     payload=payload)
         api_probe = http_probe(f"{config.api_url}/v1/systemone", timeout=15,
-                               payload=json.dumps(SMOKE_PAYLOAD).encode())
+                               payload=payload)
     llama, api = (inspect_container(name) for name in (config.llama_name, config.api_name))
     now = time.time()
     state.live.prune(now)
@@ -507,19 +523,22 @@ def run_round(config):
     action, would_restart = "none", False
     if state.recovery is not None:
         result = "loading" if llama_probe.loading else "grace"
-        state.record(result)
-        action = continue_recovery(state, path, llama_probe, llama, api, now, config.api_name)
     else:
-        result = classify(llama_probe, api_probe, (llama, api), now, config.grace)
-        state.record(result)
-        if state.consecutive_failures >= config.failure_threshold:
-            action, would_restart = start_recovery(
-                config, state, path, history, result, llama, api, now,
-            )
+        result = classify(llama_probe, llama_inference, api_probe, (llama, api), now, config.grace)
+    result = state.apply_loading_limit(result, now, config.max_loading, llama)
+    state.record(result)
+    if state.recovery is not None:
+        action = continue_recovery(state, path, llama_probe, llama, api, now, config.api_name)
+    elif state.consecutive_failures >= config.failure_threshold:
+        action, would_restart = start_recovery(
+            config, state, path, history, result, llama, api, now,
+        )
     crit = len(history.times) >= config.restart_limit
     llama_ms = round(llama_probe.latency_ms, 2)
+    llama_inference_ms = round(llama_inference.latency_ms, 2) if llama_inference else None
     api_ms = round(api_probe.latency_ms, 2) if api_probe else None
     print(f"{'CRIT ' if crit else ''}state={result} llama_ms={llama_ms} "
+          f"llama_inference_ms={llama_inference_ms if llama_inference_ms is not None else 'skipped'} "
           f"api_ms={api_ms if api_ms is not None else 'skipped'} "
           f"consecutive_failures={state.consecutive_failures} action={action} "
           f"dry_run={int(config.dry_run)}", flush=True)
@@ -527,6 +546,8 @@ def run_round(config):
     fields = {
         "state": result,
         "llama_probe_ms": llama_ms,
+        "llama_inference_ms": llama_inference_ms,
+        "llama_inference_ok": llama_inference.inference_ok if llama_inference else None,
         "api_probe_ms": api_ms,
         "consecutive_failures": state.consecutive_failures,
         "restarts_total": history.total,

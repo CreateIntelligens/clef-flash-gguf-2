@@ -18,4 +18,5 @@ Environment=CLEF_FAILURE_THRESHOLD=3
 Environment=CLEF_RESTART_COOLDOWN_SECONDS=900
 Environment=CLEF_RESTART_LIMIT_24H=3
 Environment=CLEF_STARTUP_GRACE_SECONDS=900
+Environment=CLEF_MAX_LOADING_SECONDS=1200
 ExecStart=/usr/bin/python3 /usr/local/bin/clef_flash_watchdog.py

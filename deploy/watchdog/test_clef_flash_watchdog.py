@@ -35,6 +35,7 @@ class Sandbox:
         self.config = watchdog.Config(state_dir=directory)
         self.now = 1_800_000_000
         self.llama = SUCCESS
+        self.llama_inference = SUCCESS
         self.api = SUCCESS
         self.slots = SLOTS
         self.started = {"clef-flash-service": self.now - 1800, "clef-flash-api": self.now - 1800}
@@ -76,6 +77,7 @@ class Sandbox:
         self.probes.append((url, timeout, payload))
         return {
             f"{self.config.llama_url}/health": self.llama,
+            f"{self.config.llama_url}/v1/systemone": self.llama_inference,
             f"{self.config.api_url}/v1/systemone": self.api,
             f"{self.config.llama_url}/slots": self.slots,
         }[url]
@@ -125,14 +127,14 @@ def test_replays_december_host_outage(rig, capsys):
     rig.config = replace(rig.config, dry_run=False)
     rig.started["clef-flash-service"] = rig.now - 30
     rig.started["clef-flash-api"] = rig.now - 5
-    rig.llama = rig.api = OFFLINE
+    rig.llama = rig.llama_inference = rig.api = OFFLINE
     rig.tick()
     assert rig.state.recent_states == ["grace"]
     rig.llama, rig.api = LOADING, API_ERROR
     rig.tick(6)
     assert rig.state.recent_states == ["grace"] + ["loading"] * 6
     assert rig.state.consecutive_failures == 0
-    rig.llama = rig.api = SUCCESS
+    rig.llama = rig.llama_inference = rig.api = SUCCESS
     rig.tick()
     assert rig.state.recent_states[-1] == "ok"
     assert rig.state.live.total == 0
@@ -164,6 +166,8 @@ def test_llama_failure_restarts_api_only_after_fresh_llama_is_healthy(rig):
     assert rig.state.recovery is None
     assert rig.state.live.total == 1
     assert all(not url.endswith("/v1/systemone") for url, _, _ in rig.probes)
+    assert "llama_inference_ms=" not in rig.metrics
+    assert "llama_inference_ok=" not in rig.metrics
 
     rig.tick()
     assert any(url.endswith("/v1/systemone") for url, _, _ in rig.probes)
@@ -180,28 +184,88 @@ def test_dry_run_records_restart_plan_without_executing_it(rig, capsys):
     assert rig.state.recovery is None
 
 
-def test_healthy_llama_with_failed_inference_restarts_both(rig):
+def test_api_failure_restarts_only_api_when_llama_inference_succeeds(rig):
     rig.config = replace(rig.config, dry_run=False)
     rig.api = watchdog.Probe(200, b'{"usage":{}}', 7.0)
-    rig.tick(3)
+    rig.tick(2)
+    assert rig.restarts == []
+    rig.tick()
     assert rig.state.recent_states == ["api_fail"] * 3
-    assert rig.state.inference_failed_with_healthy_llama
+    assert rig.restarts == [API_ID]
+    assert rig.state.recovery is None
+
+
+def test_healthy_llama_with_failed_direct_inference_restarts_both(rig):
+    rig.config = replace(rig.config, dry_run=False)
+    rig.llama_inference = watchdog.Probe(200, b'{"usage":{}}', 7.0)
+    rig.tick(2)
+    assert rig.restarts == []
+    rig.tick()
+    assert rig.state.recent_states == ["llama_fail"] * 3
     assert rig.restarts == [LLAMA_ID]
+    assert "llama_inference_ok=false" in rig.metrics
 
     rig.started["clef-flash-service"] = rig.now
     rig.tick()
     assert rig.restarts == [LLAMA_ID, API_ID]
 
 
+def test_stuck_loading_starts_counting_as_llama_failure(rig):
+    rig.config = replace(rig.config, dry_run=False)
+    rig.llama = rig.llama_inference = rig.api = LOADING
+    started_loading = rig.now
+    rig.tick()
+    rig.now = started_loading + 1199
+    rig.tick(seconds=1)
+    assert rig.state.recent_states[-2:] == ["loading", "loading"]
+    assert rig.state.consecutive_failures == 0
+    assert rig.state.loading_since == started_loading
+    assert rig.restarts == []
+    rig.tick(2)
+    assert rig.state.recent_states[-2:] == ["llama_fail", "llama_fail"]
+    assert rig.state.consecutive_failures == 2
+    assert rig.restarts == []
+    rig.tick()
+    assert rig.state.consecutive_failures == 3
+    assert rig.restarts == [LLAMA_ID]
+
+    rig.started["clef-flash-service"] = rig.now
+    rig.tick()
+    assert rig.state.loading_since > started_loading
+    assert rig.state.recent_states[-1] == "loading"
+
+
+def test_loading_clear_requires_a_new_full_window(rig):
+    rig.config = replace(rig.config, max_loading=120)
+    rig.llama = LOADING
+    rig.tick(2)
+    rig.llama = SUCCESS
+    rig.tick()
+    assert rig.state.loading_since is None
+    rig.llama = LOADING
+    rig.tick()
+    assert rig.state.recent_states[-1] == "loading"
+    assert rig.state.consecutive_failures == 0
+
+
+def test_api_only_loading_message_does_not_escalate_to_llama(rig):
+    rig.config = replace(rig.config, dry_run=False)
+    rig.api = watchdog.Probe(503, b'{"detail":"upstream model is loading"}', 9.0)
+    rig.tick(3)
+    assert rig.state.recent_states == ["api_fail"] * 3
+    assert rig.restarts == [API_ID]
+
+
 def test_api_loading_resets_failures_but_queue_full_does_not(rig):
     rig.api = watchdog.Probe(503, b'{"detail":{"code":"inference_queue_full"}}', 9.0)
     rig.tick(2)
     assert rig.state.consecutive_failures == 2
+    rig.llama_inference = OFFLINE
     rig.api = watchdog.Probe(503, b'{"detail":"upstream model is loading"}', 9.0)
     rig.tick()
     assert rig.state.recent_states[-1] == "loading"
     assert rig.state.consecutive_failures == 0
-    assert not rig.state.inference_failed_with_healthy_llama
+    assert rig.state.loading_since is not None
     assert rig.state.simulated.total == 0
 
 
@@ -314,6 +378,27 @@ def test_bad_state_recovers(rig, corrupt):
     assert rig.restarts == []
 
 
+def test_old_state_keeps_restart_history_but_resets_old_streak(rig):
+    rig.state_path.write_text(json.dumps({
+        "dry_run": False,
+        "consecutive_failures": 2,
+        "recent_states": ["api_fail", "api_fail"],
+        "inference_failed_with_healthy_llama": True,
+        "live": {"times": [rig.now - 1000], "total": 4},
+        "simulated": {"times": [], "total": 1},
+        "recovery": None,
+    }))
+    assert rig.state.live.total == 4
+    assert rig.state.simulated.total == 1
+    assert rig.state.consecutive_failures == 0
+    rig.config = replace(rig.config, dry_run=False)
+    rig.api = API_ERROR
+    rig.tick()
+    assert rig.state.consecutive_failures == 1
+    assert rig.restarts == []
+    assert "inference_failed_with_healthy_llama" not in rig.state_path.read_text()
+
+
 def test_line_protocol_and_runtime_attribution(rig):
     rig.gpu_rows = "10, 120\n11, 34\n12, 5\n13, 42\n14, 9\n"
     rig.files.update({
@@ -335,6 +420,8 @@ def test_line_protocol_and_runtime_attribution(rig):
         assert int(timestamp) == (rig.now - 60) * 10**9
         points[series] = dict(part.split("=", 1) for part in fields.split(","))
     assert points["clef_watchdog,dry_run=true"]["llama_probe_ms"] == "10.25"
+    assert points["clef_watchdog,dry_run=true"]["llama_inference_ms"] == "10.25"
+    assert points["clef_watchdog,dry_run=true"]["llama_inference_ok"] == "true"
     assert points["clef_watchdog,dry_run=true"]["state"] == '"ok"'
     assert points["clef_runtime,dry_run=true"] == {
         "slots_busy": "1i", "slots_total": "2i", "other_vram_mib": "42i",
@@ -353,11 +440,24 @@ def test_probe_paths_timeouts_and_payload(rig):
     rig.tick()
     assert rig.probes == [
         (f"{rig.config.llama_url}/health", 5, None),
+        (f"{rig.config.llama_url}/v1/systemone", 10, json.dumps(watchdog.SMOKE_PAYLOAD).encode()),
         (f"{rig.config.api_url}/v1/systemone", 15, json.dumps(watchdog.SMOKE_PAYLOAD).encode()),
         (f"{rig.config.llama_url}/slots", 3, None),
     ]
     assert rig.calls
     assert all(kwargs["timeout"] == 3 for _, kwargs in rig.calls)
+
+    rig.config = replace(rig.config, dry_run=False, failure_threshold=1)
+    rig.llama = OFFLINE
+    rig.calls.clear()
+    rig.probes.clear()
+    rig.tick()
+    assert rig.restarts == [LLAMA_ID]
+    budget = sum(timeout for _, timeout, _ in rig.probes)
+    budget += sum(kwargs["timeout"] for _, kwargs in rig.calls)
+    unit = Path(__file__).with_name("clef-flash-watchdog.service").read_text()
+    unit_timeout = int(re.search(r"^TimeoutStartSec=(\d+)$", unit, re.MULTILINE)[1])
+    assert budget <= unit_timeout - 3
 
 
 def test_http_transport_sends_probe_headers_and_handles_short_body(monkeypatch):
