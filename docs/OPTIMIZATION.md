@@ -195,6 +195,22 @@ docker run -d --name clef-flash-api --network clef-flash-api \
 - 每秒到達數常超過 2，所以尖峰時 llama 內部會排隊；`--parallel` 是首要測試項。
 - 每個 slot 的 context 是 `ctx-size ÷ parallel`（目前 8192）。最大請求 3,747 tokens，所以 `--parallel 4` 搭配 16384 時每 slot 只剩 4096，會擋掉最大的那類請求；要同時調 ctx。
 
+## 5b. 第 5 項實測（2026-12-10 18:48，正式 llama 直連，目前設定 b11561、parallel 2）
+
+工具：`bench/clef_bench.py`（分支 `feat/bench`）。題目 500 個不重複，`--token-scale 0.52` 校正後實際 input tokens p50 352、p90 577，接近真實流量。測試時正式流量照常進來（約每秒 0.3 次）。
+
+| 併發 | 請求數 | req/s | input tokens/s | p50 | p95 | p99 | 錯誤 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 158 | 5.25 | 2,017 | 0.160 秒 | 0.320 秒 | 0.525 秒 | 0 |
+| 2 | 170 | 5.62 | 2,081 | 0.334 秒 | 0.542 秒 | 0.926 秒 | 0 |
+
+- 併發從 1 到 2，吞吐只多 7%，延遲變成兩倍：GPU 在約 2,000 input tokens/s 就滿了。決策模型只做 prefill、不生成，加 `--parallel` 不太能提高吞吐，只是讓更多請求一起變慢。
+- 目前容量約每秒 5.5 次（每小時約 2 萬次）。12-10 尖峰每小時 6,068 次還夠；11-26 那天平均每小時約 8 千次、瞬間每秒到達最多 21 次，瞬間會排隊。
+- 同一份 50 題黃金答案錄兩次完全一致（choice 100%、機率差 0），之後換參數或換版本可直接拿來比對。
+- 因此參數測試的優先順序改為：升級 llama.cpp（10 月後有 #32713「non-causal batch 放進一個 ubatch」、#33305 決策模型 API 重構、#32078 GDN 層改 fused 等），其次是 flash attention 與 batch/ubatch；`--parallel` 與 KV cache 型別放最後。
+- vLLM／SGLang：clef-flash 官方只有 BF16（約 18 GB），A4000 放不下，也沒有官方 4-bit 版本；SGLang 只列 Hopper／Blackwell。不測。
+- Gemma 4 E4B：生成式模型，沒有決策 head，換過去會改變 API 回傳的機率與 confidence，需要有標準答案的題目才能比較。不測。
+
 ## 6. 回滾一覽
 
 | 動作 | 回滾 |
