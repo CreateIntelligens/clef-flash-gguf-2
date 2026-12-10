@@ -15,14 +15,17 @@ python3 -m venv .venv
 
 ### 1. `gen` — Generate unique payloads (JSONL)
 
-Generates deterministic, unique `SystemOneRequest` JSONL payloads with varied business text (invoices, support tickets, orders, logistics), low prefix similarity (to avoid inflating throughput via prompt caching), 1–6 questions per payload covering `choice`, `noul`, and `score`, and estimated input-token lengths shaped to match observed traffic (`p50≈327`, `p90≈566`, `p99≈918`, upper tail up to ~3,550).
+Generates deterministic, unique `SystemOneRequest` JSONL payloads with varied business text (invoices, support tickets, orders, logistics), low prefix similarity (to avoid inflating throughput via prompt caching), 1–6 questions per payload covering `choice`, `noul`, and `score`, and sampled input-token targets shaped to match observed traffic (`p50≈327`, `p90≈566`, `p99≈918`, upper tail up to ~3,550).
 
 ```sh
 .venv/bin/python bench/clef_bench.py gen \
   --count 1000 \
   --seed 42 \
+  --token-scale 0.52 \
   --output bench-payloads.jsonl
 ```
+
+About `--token-scale` (default `0.52`): each payload's sampled target token count is multiplied by `--token-scale` before converting to character length (`chars / 4`). The default `0.52` was calibrated empirically against the real `llama.cpp` Clef-Flash deployment (where unscaled `chars / 4` underestimated actual `usage.input_tokens` by roughly 2× due to prompt template and tokenizer overhead). When switching models, prompt templates, or tokenizers, re-calibrate `--token-scale` by running `golden record` and inspecting the reported `usage.input_tokens` (`actual_input_tokens_p50/p90/p99`) in the output.
 
 ### 2. `sweep` — Closed-loop concurrency sweep
 
@@ -89,7 +92,7 @@ Record sequential responses for a fixed payload set (default first 50 payloads) 
   --output results/golden-diff.json
 ```
 
-Fine-grained thresholds can be overridden independently with `--noul-threshold`, `--score-threshold`, and `--prob-threshold`. Exit code is `0` when all questions pass and `1` when any item exceeds threshold.
+Fine-grained thresholds can be overridden independently with `--noul-threshold`, `--score-threshold`, and `--prob-threshold`. If `-o` / `--output` is omitted for `golden diff`, the diff JSON is written to `file_a`'s directory (not the current working directory). Exit code is `0` when all questions pass and `1` when any item exceeds threshold.
 
 ## Safety limits (always enabled)
 

@@ -36,6 +36,7 @@ DEFAULT_GPU_CHECK_INTERVAL = 2.0
 DEFAULT_REQUEST_TIMEOUT = 30.0
 DEFAULT_DIFF_THRESHOLD = 0.05
 DEFAULT_GOLDEN_LIMIT = 50
+DEFAULT_TOKEN_SCALE = 0.52
 
 # Empirical production arrivals-per-second distribution (active seconds):
 # p50=2, p90=6, p99=8, max=21.
@@ -356,12 +357,15 @@ def generate_payloads(
     seed: int = 42,
     min_tokens: int = 120,
     max_tokens: int = 3600,
+    token_scale: float = DEFAULT_TOKEN_SCALE,
 ) -> list[dict[str, Any]]:
     """Generate `count` unique SystemOneRequest payloads with realistic token lengths and low LCP."""
     if count < 1:
         raise ValueError("count must be >= 1")
     if min_tokens < 40 or max_tokens < min_tokens:
         raise ValueError("invalid min_tokens/max_tokens range")
+    if not math.isfinite(token_scale) or token_scale <= 0:
+        raise ValueError("token_scale must be a finite number > 0")
 
     rng = random.Random(seed)
     domains = ("invoice", "support", "order", "logistics")
@@ -377,7 +381,7 @@ def generate_payloads(
 
         skeleton = {"model": "clef-flash", "state": "", "questions": questions}
         base_chars = len(json.dumps(skeleton, ensure_ascii=False, separators=(",", ":")))
-        target_chars = target_tokens * 4
+        target_chars = max(1, round(target_tokens * token_scale * 4))
 
         # If target_tokens is small and questions alone exceed budget, drop duplicate types first.
         while len(questions) > 1 and base_chars + 100 > target_chars:
@@ -1689,9 +1693,10 @@ def _write_json(path: Path, data: dict[str, Any]) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def _default_output_path(prefix: str) -> Path:
+def _default_output_path(prefix: str, directory: Path | None = None) -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    return Path(f"{prefix}-{stamp}.json")
+    filename = f"{prefix}-{stamp}.json"
+    return (directory / filename) if directory is not None else Path(filename)
 
 
 def _parse_headers(raw_headers: Sequence[str] | None, probe: bool) -> dict[str, str]:
@@ -1836,8 +1841,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("-n", "--count", type=int, default=500, help="Number of unique payloads (default: 500).")
     p_gen.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
     p_gen.add_argument("-o", "--output", type=Path, default=Path("payloads.jsonl"), help="Output JSONL path.")
-    p_gen.add_argument("--min-tokens", type=int, default=120, help="Minimum estimated input tokens (default: 120).")
-    p_gen.add_argument("--max-tokens", type=int, default=3600, help="Maximum estimated input tokens (default: 3600).")
+    p_gen.add_argument("--min-tokens", type=int, default=120, help="Minimum target input tokens before scaling (default: 120).")
+    p_gen.add_argument("--max-tokens", type=int, default=3600, help="Maximum target input tokens before scaling (default: 3600).")
+    p_gen.add_argument(
+        "--token-scale",
+        type=float,
+        default=DEFAULT_TOKEN_SCALE,
+        help=(
+            f"Multiplier applied to sampled target tokens before chars/4 sizing "
+            f"(default: {DEFAULT_TOKEN_SCALE}, calibrated against llama.cpp usage.input_tokens)."
+        ),
+    )
 
     # sweep
     p_sweep = sub.add_parser("sweep", help="Closed-loop concurrency sweep benchmark.")
@@ -1905,7 +1919,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         type=Path,
         default=None,
-        help="Optional output JSON report path (default: timestamped golden-diff-*.json).",
+        help="Optional output JSON report path (default: golden-diff-*.json in file_a's directory).",
     )
 
     return parser
@@ -1937,6 +1951,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seed=args.seed,
                 min_tokens=args.min_tokens,
                 max_tokens=args.max_tokens,
+                token_scale=args.token_scale,
             )
             write_payloads_jsonl(args.output, payloads)
             est = [estimate_payload_tokens(p) for p in payloads]
@@ -1945,8 +1960,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 for q in p["questions"].values():
                     q_counts[q["type"]] += 1
             print(
-                f"Generated {len(payloads)} unique payloads -> {args.output}\n"
-                f"Estimated input tokens: min={min(est)} p50={percentile(est, 50):.0f} "
+                f"Generated {len(payloads)} unique payloads (token_scale={args.token_scale}) -> {args.output}\n"
+                f"Raw chars/4 estimate: min={min(est)} p50={percentile(est, 50):.0f} "
                 f"p90={percentile(est, 90):.0f} p99={percentile(est, 99):.0f} max={max(est)}\n"
                 f"Question totals: choice={q_counts['choice']} noul={q_counts['noul']} score={q_counts['score']}"
             )
@@ -2044,7 +2059,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     label_a=str(args.file_a),
                     label_b=str(args.file_b),
                 )
-                out_path = args.output or _default_output_path("golden-diff")
+                out_path = args.output or _default_output_path("golden-diff", directory=args.file_a.parent)
                 _write_json(out_path, report)
                 print(format_golden_diff_summary(report))
                 print(f"\nDiff written to: {out_path}")

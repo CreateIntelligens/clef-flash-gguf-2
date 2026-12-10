@@ -107,10 +107,11 @@ def test_gen_unique_reproducible_and_distribution() -> None:
     p50 = cb.percentile(est_tokens, 50)
     p90 = cb.percentile(est_tokens, 90)
     p99 = cb.percentile(est_tokens, 99)
-    assert 270 <= p50 <= 390, f"unexpected p50={p50}"
-    assert 480 <= p90 <= 670, f"unexpected p90={p90}"
-    assert 750 <= p99 <= 1150, f"unexpected p99={p99}"
-    assert max(est_tokens) <= 3650
+    # Default token_scale=0.52 scales target [327, 566, 918] down to chars/4 ~ [170, 294, 477].
+    assert 135 <= p50 <= 215, f"unexpected scaled p50={p50}"
+    assert 240 <= p90 <= 370, f"unexpected scaled p90={p90}"
+    assert 370 <= p99 <= 600, f"unexpected scaled p99={p99}"
+    assert max(est_tokens) <= 2100
 
     type_counts = {"choice": 0, "noul": 0, "score": 0}
     for p in payloads_a:
@@ -151,6 +152,82 @@ def test_gen_cli_roundtrip_jsonl(tmp_path: Path) -> None:
     loaded = cb.load_payloads_jsonl(out_file)
     assert len(loaded) == 25
     assert len({cb.payload_sha256(p) for p in loaded}) == 25
+
+
+def test_gen_token_scale_adjusts_length_and_validates(tmp_path: Path) -> None:
+    unscaled = cb.generate_payloads(count=400, seed=42, token_scale=1.0)
+    scaled = cb.generate_payloads(count=400, seed=42, token_scale=0.52)
+
+    est_unscaled = [cb.estimate_payload_tokens(p) for p in unscaled]
+    est_scaled = [cb.estimate_payload_tokens(p) for p in scaled]
+
+    p50_u = cb.percentile(est_unscaled, 50)
+    p90_u = cb.percentile(est_unscaled, 90)
+    p99_u = cb.percentile(est_unscaled, 99)
+    assert 270 <= p50_u <= 390
+    assert 480 <= p90_u <= 670
+    assert 750 <= p99_u <= 1150
+
+    p50_s = cb.percentile(est_scaled, 50)
+    p90_s = cb.percentile(est_scaled, 90)
+    ratio = p50_s / p50_u
+    assert 0.45 <= ratio <= 0.60, f"unexpected scale ratio={ratio}"
+    assert p90_s < p90_u * 0.65
+
+    out_custom = tmp_path / "scaled.jsonl"
+    assert cb.main(["gen", "-n", "20", "--seed", "42", "--token-scale", "0.4", "-o", str(out_custom)]) == 0
+    custom_est = [cb.estimate_payload_tokens(p) for p in cb.load_payloads_jsonl(out_custom)]
+    assert cb.percentile(custom_est, 50) < p50_s
+
+    for bad in (0.0, -0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            cb.generate_payloads(count=5, seed=1, token_scale=bad)
+    assert cb.main(["gen", "-n", "5", "--token-scale", "0", "-o", str(tmp_path / "bad.jsonl")]) == 2
+
+
+def test_golden_diff_default_output_uses_file_a_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dir_a = tmp_path / "run_a"
+    dir_b = tmp_path / "run_b"
+    work_dir = tmp_path / "other_cwd"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    work_dir.mkdir()
+
+    rec = {
+        "mode": "golden_record",
+        "target": "http://mock.invalid",
+        "records": [
+            {
+                "index": 0,
+                "payload_sha256": "hash-0",
+                "ok": True,
+                "status_code": 200,
+                "error": None,
+                "response": {
+                    "model": "clef-flash",
+                    "answers": {"urgent": {"type": "noul", "noul": 0.4}},
+                    "usage": {"input_tokens": 320, "output_tokens": 0},
+                },
+            }
+        ],
+    }
+    file_a = dir_a / "golden-a.json"
+    file_b = dir_b / "golden-b.json"
+    file_a.write_text(json.dumps(rec), encoding="utf-8")
+    file_b.write_text(json.dumps(rec), encoding="utf-8")
+
+    monkeypatch.chdir(work_dir)
+    rc = cb.main(["golden", "diff", str(file_a), str(file_b)])
+    assert rc == 0
+
+    assert list(work_dir.glob("golden-diff-*.json")) == []
+    assert list(dir_b.glob("golden-diff-*.json")) == []
+    created = list(dir_a.glob("golden-diff-*.json"))
+    assert len(created) == 1
+    diff_data = json.loads(created[0].read_text(encoding="utf-8"))
+    assert diff_data["summary"]["passed"] is True
 
 
 def test_burst_profile_distribution() -> None:
