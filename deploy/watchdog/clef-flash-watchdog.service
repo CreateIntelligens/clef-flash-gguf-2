@@ -1,0 +1,21 @@
+[Unit]
+Description=Clef Flash inference watchdog
+After=docker.service
+
+[Service]
+Type=oneshot
+User=root
+TimeoutStartSec=55
+StateDirectory=clef-flash-watchdog
+StateDirectoryMode=0755
+Environment=CLEF_WATCHDOG_DRY_RUN=1
+Environment=CLEF_LLAMA_URL=http://localhost:18080
+Environment=CLEF_API_URL=http://localhost:18100
+Environment=CLEF_STATE_DIR=/var/lib/clef-flash-watchdog
+Environment=CLEF_LLAMA_CONTAINER=clef-flash-service
+Environment=CLEF_API_CONTAINER=clef-flash-api
+Environment=CLEF_FAILURE_THRESHOLD=3
+Environment=CLEF_RESTART_COOLDOWN_SECONDS=900
+Environment=CLEF_RESTART_LIMIT_24H=3
+Environment=CLEF_STARTUP_GRACE_SECONDS=900
+ExecStart=/usr/bin/python3 /usr/local/bin/clef_flash_watchdog.py
