@@ -222,6 +222,32 @@ docker run -d --name clef-flash-api --network clef-flash-api \
 - 還沒做：API 容器仍綁在主機私網 IP 的 18100，直連會繞過驗證；限流。
 - 回滾：還原 `conf.d/clef-api.conf.bak-20261211-before-api-key`，`nginx -t && systemctl reload nginx`。
 
+## 5d. compose 切換與 `--parallel 1`（2026-12-11 17:20 生效）
+
+- 併發 4 以上時，偶爾有請求卡約 30 秒：第二個 slot 在兩個請求幾乎同時進來時會空等約 30 秒才處理。gb10 與 A4000 都重現，llama.cpp b11561 與 b13043 都有。正式日誌 81 小時內有 19 筆超過 25 秒。
+- `--parallel 2` 不增加吞吐（prefill 已吃滿 GPU），因此改成 `--parallel 1`、`--ctx-size 8192`，每 slot context 不變。
+- 切換成 compose：服務中斷約 19 秒，模型重載 8 秒（檔案在 page cache）。
+- 驗證：
+  - 18080／18100 只聽 127.0.0.1，GPU 走 CDI。
+  - 50 題黃金答案與切換前完全一致。
+  - 公開 401／200、jti-ai 實打 200、watchdog dry-run ok、遙測 0 錯誤。
+  - 併發 1／2／4／8 的 p99 為 0.76／0.93／1.06／1.76 秒，最慢 1.84 秒，30 秒卡頓消失。
+- nginx 改由 `deploy/nginx/render.sh --install` 安裝，增加延遲日誌 `/var/log/nginx/clef-access.log`，`X-Forwarded-For` 改為覆寫，API 日誌已記到真實來源 IP。
+- `~/bin/clef-model-switch` 已停用（改名 `.retired-20261211`），換模型改用 `.env` 與 `docker compose up -d llama`。
+- 舊容器保留為 `clef-flash-service-pre-compose`、`clef-flash-api-pre-compose`（已停止、不自動重啟）。
+
+### Gemma 4 E4B 對照（POC-75，A4000，同一時段）
+
+| 項目 | clef-flash（np 1） | Gemma 4 E4B Q4_K_M（logprob 打分） |
+| --- | --- | --- |
+| openVman 112 題準確率（正序／反序） | 97.3% / 97.3% | 99.1% / 96.4% |
+| 正反序答案翻轉 | 0 / 112 | 5 / 112 |
+| ECE（最大機率） | 0.047 | 0.008 |
+| 每筆延遲 p50／p95（50 題多題 payload） | 0.163 / 0.277 秒 | 0.206 / 0.392 秒 |
+| 顯存 | 約 7.4 GB | 約 3.6 GB |
+
+樣本只有 112 題，差距在一兩題之內；Gemma 對選項順序較敏感，多題請求較慢。目前沒有換模型的依據。
+
 ## 6. 回滾一覽
 
 compose 化之後的部署與回滾以 `docs/DEPLOY.md` 為準；下表是各項變更的回滾方式。
