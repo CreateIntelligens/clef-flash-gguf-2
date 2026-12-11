@@ -92,13 +92,33 @@ Example structured score answer:
 
 | Status | Meaning |
 | --- | --- |
-| 400 | The model rejected the request. |
+| 400 | The request was rejected (for example, invalid UTF-8 characters such as lone surrogates, or input beyond the 4,096-token physical batch). |
 | 422 | The request body failed API validation. |
-| 500 | Backend inference failed; this can include input beyond the 4,096-token physical batch. |
+| 500 | Backend inference or unexpected facade failure. |
 | 501 | The model does not support the requested input. |
 | 502 | The model backend returned an invalid response. |
-| 503 | The model backend is unavailable. |
+| 503 | The model backend is unavailable or the inference queue is full. |
 | 504 | The model backend timed out. |
+
+## Environment variables
+
+| Variable | Description |
+| --- | --- |
+| `LLAMA_SERVER_URL` | Upstream `llama.cpp` server base URL. |
+| `REQUEST_TIMEOUT_SECONDS` | Per-request upstream timeout in seconds (default `300`). |
+| `MAX_CONCURRENT_INFERENCE` | Maximum concurrent upstream inference requests (default `64`). |
+| `INFERENCE_QUEUE_TIMEOUT` | Maximum seconds to wait for an inference slot before returning `503` (default `10.0`). |
+| `INFLUX_URL` | InfluxDB v2 write endpoint URL. Unset or blank disables telemetry. |
+| `INFLUX_TOKEN` | InfluxDB write token. Ignored when `INFLUX_TOKEN_FILE` is set. |
+| `INFLUX_TOKEN_FILE` | Path to a UTF-8 file containing the InfluxDB write token (leading/trailing whitespace stripped). Takes precedence over `INFLUX_TOKEN`. |
+| `HOST_NAME` | `host` tag reported in InfluxDB telemetry. Defaults to the system/container hostname when unset or blank. |
+| `METRICS_TOKEN` | Shared secret for `GET /metrics` via the `X-Clef-Metrics-Token` header. Ignored when `METRICS_TOKEN_FILE` is set. |
+| `METRICS_TOKEN_FILE` | Path to a UTF-8 file containing the metrics token (whitespace stripped). Takes precedence over `METRICS_TOKEN`. |
+
+## Observability and probes
+
+- `GET /metrics` exposes Prometheus text format metrics (`clef_requests_total`, `clef_inflight_requests`, `clef_waiting_requests`, `clef_upstream_latency_seconds`, `clef_telemetry_errors_total`, and `clef_probe_requests_total`). It is hidden from `/openapi.json` and returns `404` unless a metrics token is configured and matched by `X-Clef-Metrics-Token`.
+- Requests to `POST /v1/systemone` with header `X-Clef-Probe: 1` run inference normally, add `probe=true` to InfluxDB telemetry tags, and increment `clef_probe_requests_total` instead of `clef_requests_total`.
 
 ## Local deployment
 
