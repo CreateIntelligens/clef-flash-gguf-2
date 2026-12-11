@@ -2,12 +2,8 @@
 
 This service exposes the Cloudflare Clef-Flash model through a stable API facade and interactive API documentation. The model backend is llama.cpp; this facade publishes only the health and System One decision routes.
 
-Active service endpoints:
-- Primary GPU API: 10.9.0.32 at https://clef.create360.ai.
-- Secondary CPU API: 10.9.0.99 at https://clef.aiurl.tw, with inference telemetry.
-
-Both deployments expose the same System One request schema. Check their public
-OpenAPI documents after changing a contract.
+Public endpoint: https://clef.create360.ai. Check its OpenAPI document after
+changing a contract.
 
 ## Documentation and endpoints
 
@@ -22,7 +18,6 @@ OpenAPI documents after changing a contract.
 The OpenAPI server URL is relative (`/`) so the same document works behind a hostname or reverse proxy.
 
 Primary live documentation: https://clef.create360.ai/openapi.json
-Secondary live documentation: https://clef.aiurl.tw/openapi.json
 
 ## Request
 
@@ -120,27 +115,17 @@ Example structured score answer:
 - `GET /metrics` exposes Prometheus text format metrics (`clef_requests_total`, `clef_inflight_requests`, `clef_waiting_requests`, `clef_upstream_latency_seconds`, `clef_telemetry_errors_total`, and `clef_probe_requests_total`). It is hidden from `/openapi.json` and returns `404` unless a metrics token is configured and matched by `X-Clef-Metrics-Token`.
 - Requests to `POST /v1/systemone` with header `X-Clef-Probe: 1` run inference normally, add `probe=true` to InfluxDB telemetry tags, and increment `clef_probe_requests_total` instead of `clef_requests_total`.
 
-## Local deployment
+## Deployment
 
-Release 1.0.2-legend builds on the deployed local/clef-flash-api:1.0.1-telemetry image. This preserves its telemetry module and runtime dependencies.
+The image is built from this directory (`Dockerfile`, `builder` -> `runner`,
+base pinned by digest, dependencies pinned by `constraints.txt`) and run by the
+repository's `compose.yaml`; see `docs/DEPLOY.md`.
 
-The API facade is reachable at `http://10.9.0.32:18100` from the private network and at `http://127.0.0.1:18100` on the host. The model service remains on the Docker network and is not exposed by this facade. The public `clef.create360.ai` hostname redirects HTTP requests to HTTPS; its ACME HTTP-01 token path is served from the mounted challenge webroot during certificate issuance.
+The container listens on 8000, published on host loopback only. The host nginx
+enforces the API key and overwrites `X-Forwarded-For` with the real peer, so
+uvicorn trusts forwarded headers from any hop. The public hostname redirects
+HTTP to HTTPS; its ACME HTTP-01 token path is served from the mounted challenge
+webroot during certificate issuance.
 
-Browser CORS allows all origins for `GET`, `POST`, and `OPTIONS`; credentialed browser requests and cookies are disabled. The API is public and does not require an API key.
-
-```sh
-docker network create clef-flash-api
-docker network connect clef-flash-api clef-flash-service
-docker build -t local/clef-flash-api:1.0.2-legend .
-docker run -d \
-  --name clef-flash-api \
-  --restart unless-stopped \
-  --network clef-flash-api \
-  -e LLAMA_SERVER_URL=http://clef-flash-service:8080 \
-  -v /usr/share/nginx/html:/acme-root:ro \
-  -p 127.0.0.1:18100:8000 \
-  -p 10.9.0.32:18100:8000 \
-  local/clef-flash-api:1.0.2-legend
-```
-
-The public endpoint currently has no API-key authentication. Place it behind an access policy when callers need to be restricted.
+Browser CORS allows all origins for `GET`, `POST`, and `OPTIONS`; credentialed
+browser requests and cookies are disabled.

@@ -1,0 +1,98 @@
+# Clef-Flash decision API: llama.cpp backend + FastAPI facade.
+# The host nginx terminates TLS and proxies to the facade on loopback;
+# see deploy/nginx/. Deployment-specific values live in the untracked .env
+# (copy .env.example).
+
+name: clef-flash
+
+x-labels: &labels
+  com.create360.clef-flash: "production"
+
+services:
+  llama:
+    container_name: clef-flash-service
+    image: ghcr.io/ggml-org/llama.cpp@sha256:749c3f746ad69c78e445432f48af6a87086df17be413064165db6bd18c38eb6a
+    restart: unless-stopped
+    labels: *labels
+    ports:
+      - "127.0.0.1:${CLEF_LLAMA_PORT:-18080}:8080"
+    volumes:
+      - "${CLEF_MODEL_DIR:?set CLEF_MODEL_DIR in .env}:/models:ro"
+    # Item-5 candidates are tried by changing these in .env or an override file.
+    command:
+      - -m
+      - /models/${CLEF_MODEL_FILE:-Cloudflare_clef-flash-Q4_K_M.gguf}
+      - --mmproj
+      - /models/${CLEF_MMPROJ_FILE:-mmproj-Cloudflare_clef-flash-f16.gguf}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --ctx-size
+      - "${CLEF_CTX_SIZE:-16384}"
+      - --batch-size
+      - "${CLEF_BATCH_SIZE:-4096}"
+      - --ubatch-size
+      - "${CLEF_UBATCH_SIZE:-4096}"
+      - --threads
+      - "${CLEF_THREADS:-16}"
+      - --parallel
+      - "${CLEF_PARALLEL:-2}"
+      - --n-gpu-layers
+      - "99"
+      - --metrics
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      # Model load took about 5 minutes after the 2026-12-10 forced reboot.
+      start_period: 600s
+    # CDI survives systemd daemon-reload; the legacy runtime hook does not.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: cdi
+              capabilities: [gpu]
+              device_ids:
+                - nvidia.com/gpu=all
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: 50m
+        max-file: "3"
+
+  api:
+    container_name: clef-flash-api
+    image: local/clef-flash-api:${CLEF_API_TAG:-2.0.0}
+    build:
+      context: ./clef-flash-api
+    pull_policy: never
+    restart: unless-stopped
+    labels: *labels
+    # Loopback only: the public path is nginx, which enforces the API key.
+    ports:
+      - "127.0.0.1:${CLEF_API_PORT:-18100}:8000"
+    volumes:
+      - /usr/share/nginx/html:/acme-root:ro
+    environment:
+      LLAMA_SERVER_URL: http://llama:8080
+      HOST_NAME: ${CLEF_HOST_NAME:-}
+      INFLUX_URL: ${INFLUX_URL:-}
+      INFLUX_TOKEN_FILE: /run/secrets/influx_token
+      METRICS_TOKEN_FILE: /run/secrets/metrics_token
+    secrets:
+      - influx_token
+      - metrics_token
+    # Not gated on llama health: the facade answers 503 while the model loads.
+    depends_on:
+      llama:
+        condition: service_started
+    logging: *logging
+
+secrets:
+  influx_token:
+    file: ${CLEF_SECRETS_DIR:-./secrets}/influx_token
+  metrics_token:
+    file: ${CLEF_SECRETS_DIR:-./secrets}/metrics_token

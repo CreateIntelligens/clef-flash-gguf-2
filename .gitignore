@@ -10,3 +10,4 @@ compat-staging-*/
 !.env.example
 test_clef_cpu.py
 .worktree/
+secrets/

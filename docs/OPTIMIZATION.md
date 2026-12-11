@@ -224,11 +224,14 @@ docker run -d --name clef-flash-api --network clef-flash-api \
 
 ## 6. 回滾一覽
 
+compose 化之後的部署與回滾以 `docs/DEPLOY.md` 為準；下表是各項變更的回滾方式。
+
 | 動作 | 回滾 |
 | --- | --- |
 | Telegraf 讀狀態檔 | 刪 `/etc/telegraf/telegraf.d/clef.conf`，`systemctl restart telegraf` |
 | watchdog timer | `systemctl disable --now clef-flash-watchdog.timer` |
 | 停每日重啟 | `systemctl enable --now clef-flash-restart.timer` |
-| nginx log 格式 | 還原備份的 `clef-api.conf`，`nginx -t && systemctl reload nginx` |
-| llama 加 `--metrics` | 刪新容器，把改名保留的舊容器改回 `clef-flash-service` 並啟動；或用上方啟動參數重建 |
-| API 新版本 | 用上方啟動參數以 `local/clef-flash-api:1.0.3-async-pool` 重建 |
+| nginx vhost | 還原 `conf.d/clef-api.conf.bak-<時間>`，`nginx -t && systemctl reload nginx` |
+| API key | 同上，還原加 key 之前的備份 `clef-api.conf.bak-20261211-before-api-key` |
+| compose 化 | `docker compose down`，把改名保留的 `*-pre-compose` 兩個容器改回原名並啟動 |
+| API 版本 | `.env` 的 `CLEF_API_TAG` 改回前一版，`docker compose up -d api` |
