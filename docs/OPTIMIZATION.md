@@ -211,6 +211,17 @@ docker run -d --name clef-flash-api --network clef-flash-api \
 - vLLM／SGLang：clef-flash 官方只有 BF16（約 18 GB），A4000 放不下，也沒有官方 4-bit 版本；SGLang 只列 Hopper／Blackwell。不測。
 - Gemma 4 E4B：生成式模型，沒有決策 head，換過去會改變 API 回傳的機率與 confidence，需要有標準答案的題目才能比較。不測。
 
+## 5c. 第 3 項：對外加 API key（2026-12-11 12:43:39 生效）
+
+- 主要流量來自外部、身分已確認的非公司服務，決定擋掉，改為需要 API key。
+- nginx 驗證 `Authorization: Bearer <key>` 或 `X-API-Key: <key>`，沒帶或帶錯一律 401 JSON。`/health`、`/docs`、`/redoc`、`/openapi.json`、ACME 路徑與 CORS 預檢不驗證。
+- key 只放在主機上 root 專用的 `/etc/nginx/clef-secrets/`（0600），設定檔用 include 讀取。key 字串超過 64 bytes，所以另加 `conf.d/00-map-hash.conf`（`map_hash_bucket_size 128;`），它必須排在所有 map 之前。
+- 公司內部呼叫端：jti-ai（正式與 rag 的 backend）已帶 key 並實測 200；openVman 的決策路由把 clef 當 Gemini 的備援，補 key 交由 openVman 處理。
+- 生效後外部來源全數 401，llama 每分鐘處理量從 65–84 降到 0。
+- watchdog、壓測工具、`clef-model-switch` 都走 loopback 18100／18080，不受影響。
+- 還沒做：API 容器仍綁在主機私網 IP 的 18100，直連會繞過驗證；限流。
+- 回滾：還原 `conf.d/clef-api.conf.bak-20261211-before-api-key`，`nginx -t && systemctl reload nginx`。
+
 ## 6. 回滾一覽
 
 | 動作 | 回滾 |
