@@ -248,6 +248,40 @@ docker run -d --name clef-flash-api --network clef-flash-api \
 
 樣本只有 112 題，差距在一兩題之內；Gemma 對選項順序較敏感，多題請求較慢。目前沒有換模型的依據。
 
+## 5e. 後端換成 Gemma 4 E4B（2026-12-14 10:23 生效）
+
+- 決策：使用者為了省顯存（llama 7.46 GB → 4.70 GB）並保留音訊輸入能力，決定改用 Gemma 4 E4B（unsloth Q4_K_M + mmproj F16）。自傷判斷的退步經評估後接受：jti-ai 以 Jev 優先，這裡只是第一層過濾，後面還有大模型。
+- 作法：facade 新增 `CLEF_BACKEND=generative`，把 `/v1/systemone` 每題轉成一次 chat completion，取第一個 token 的 logprob 換算各選項機率；回應格式與 clef 相同，客戶端不用改。compose 以 `compose.gemma.yaml` override 切換，API 映像 `local/clef-flash-api:2.1.2`。
+- 上線前零脈絡審查修正：
+  - 模型輸出對不上選項時回 502，不再默默回 0.5。
+  - 選項改用字母 A–T，score 改用數字，避免選項名稱有共同開頭時答案顛倒。
+  - 上游扇出加上限：單一請求 4、全程序 8；題數上限 32、選項上限 20。
+  - STATE 一律編成單行 JSON，使用者文字偽造不出段落。
+  - watchdog 加上 `auto` 探測，會自動改用 chat。
+- 提示改回一般的 `STATE:`／`QUESTION:`／`OPTIONS:` 標題：`<<<` 分隔符號會被 Gemma 當成答案的第一個 token。
+- A4000 驗證（2.1.2，切換前在旁邊的埠跑）：
+
+| 項目 | clef（np 1） | Gemma 4 E4B |
+| --- | --- | --- |
+| 112 題路由分類（正序／反序） | 109 / 109 | 108 / 110 |
+| 正反序答案翻轉 | 0 | 4 |
+| 自傷 81 題召回／誤報（門檻 0.5） | 34/37、3/44 | 30/37、1/44 |
+| 自傷題延遲 p50／最慢 | 0.12 / 0.13 秒 | 0.155 / 0.189 秒 |
+| 併發 1／4／8 最慢 | 1.47 / 1.10 / 1.76 秒 | 0.71 / 6.12 / 4.45 秒 |
+| 吞吐 | 約 5.8 req/s | 約 4.0–4.3 req/s |
+| 圖片紅／藍 | 正確 | 正確 |
+
+- Gemma 在自傷題漏的主要是「已在準備方法、工具」類（6 題中 1 題），且提示詞注入會被騙（雙向各 1 題）。
+- 切換：服務中斷約 46 秒。驗證項目：
+  - 公開網址 401／200。
+  - jti-ai 正式與 rag 實打 200，約 0.4 秒。
+  - watchdog dry-run 自動改用 chat 探測。
+  - 遙測 0 錯誤。
+- 回滾：`cp ~/.config/clef-flash/env.clef-backup-20261214 .env && docker compose up -d`，clef 模型檔與映像保留。
+- 待觀察：
+  - facade 的 p99（c=4 有一筆 6.1 秒，jti-ai 限 0.8 秒）。
+  - choice 正反序取平均（`CLEF_GENERATIVE_ORDER_AVERAGE=1`）能減少翻轉，代價是 choice 與 score 多一次呼叫。
+
 ## 6. 回滾一覽
 
 compose 化之後的部署與回滾以 `docs/DEPLOY.md` 為準；下表是各項變更的回滾方式。
@@ -261,3 +295,4 @@ compose 化之後的部署與回滾以 `docs/DEPLOY.md` 為準；下表是各項
 | API key | 同上，還原加 key 之前的備份 `clef-api.conf.bak-20261211-before-api-key` |
 | compose 化 | `docker compose down`，把改名保留的 `*-pre-compose` 兩個容器改回原名並啟動 |
 | API 版本 | `.env` 的 `CLEF_API_TAG` 改回前一版，`docker compose up -d api` |
+| 後端換回 clef | `cp ~/.config/clef-flash/env.clef-backup-20261214 .env && docker compose up -d` |
