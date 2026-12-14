@@ -2,12 +2,8 @@
 
 This service exposes the Cloudflare Clef-Flash model through a stable API facade and interactive API documentation. The model backend is llama.cpp; this facade publishes only the health and System One decision routes.
 
-Active service endpoints:
-- Primary GPU API: 10.9.0.32 at https://clef.create360.ai.
-- Secondary CPU API: 10.9.0.99 at https://clef.aiurl.tw, with inference telemetry.
-
-Both deployments expose the same System One request schema. Check their public
-OpenAPI documents after changing a contract.
+Public endpoint: https://clef.create360.ai. Check its OpenAPI document after
+changing a contract.
 
 ## Documentation and endpoints
 
@@ -22,7 +18,6 @@ OpenAPI documents after changing a contract.
 The OpenAPI server URL is relative (`/`) so the same document works behind a hostname or reverse proxy.
 
 Primary live documentation: https://clef.create360.ai/openapi.json
-Secondary live documentation: https://clef.aiurl.tw/openapi.json
 
 ## Request
 
@@ -92,35 +87,67 @@ Example structured score answer:
 
 | Status | Meaning |
 | --- | --- |
-| 400 | The model rejected the request. |
+| 400 | The request was rejected (for example, invalid UTF-8 characters such as lone surrogates, input beyond the physical batch or model context size, or too many options/questions in generative mode). |
 | 422 | The request body failed API validation. |
-| 500 | Backend inference failed; this can include input beyond the 4,096-token physical batch. |
+| 500 | Backend inference or unexpected facade failure. |
 | 501 | The model does not support the requested input. |
-| 502 | The model backend returned an invalid response. |
-| 503 | The model backend is unavailable. |
+| 502 | The model backend returned an invalid response or unusable output (`unusable_model_output` when generative option logprob coverage is below `CLEF_GENERATIVE_MIN_COVERAGE`). |
+| 503 | The model backend is unavailable or the inference queue is full. |
 | 504 | The model backend timed out. |
 
-## Local deployment
+## Environment variables
 
-Release 1.0.2-legend builds on the deployed local/clef-flash-api:1.0.1-telemetry image. This preserves its telemetry module and runtime dependencies.
+| Variable | Description |
+| --- | --- |
+| `LLAMA_SERVER_URL` | Upstream `llama.cpp` server base URL. |
+| `CLEF_BACKEND` | Backend mode: `decision` (default, proxies `/v1/systemone`) or `generative` (translates questions to `/v1/chat/completions` with `top_logprobs`). |
+| `CLEF_MODEL_TAG` | `model` tag reported to InfluxDB telemetry (default `clef-flash`; HTTP response `model` stays `clef-flash`). |
+| `CLEF_GENERATIVE_TOP_N` | `top_logprobs` requested in `generative` mode (default `20`). |
+| `CLEF_GENERATIVE_ORDER_AVERAGE` | Set to `1` in `generative` mode to run forward and reversed option orders for `choice` and `score` and average probabilities (`noul` unaffected; default `0`). |
+| `CLEF_GENERATIVE_MAX_OPTIONS` | Maximum `choice` options or `score` levels allowed in `generative` mode before returning `400` `too_many_options` (default `20`, max `26`; `decision` mode allows up to `255` choice options). |
+| `CLEF_GENERATIVE_MIN_COVERAGE` | Minimum matched option probability sum in `top_logprobs` before returning `502` `unusable_model_output` (default `0.5`). |
+| `CLEF_GENERATIVE_MAX_PARALLEL_CALLS` | Maximum concurrent upstream calls per `/v1/systemone` request in `generative` mode (default `4`). |
+| `CLEF_GENERATIVE_MAX_UPSTREAM_CALLS` | Maximum concurrent upstream calls across the whole facade process in `generative` mode (default `8`). |
+| `CLEF_GENERATIVE_MAX_QUESTIONS` | Maximum questions per `/v1/systemone` request in `generative` mode before returning `400` `too_many_questions` (default `32`). |
+| `REQUEST_TIMEOUT_SECONDS` | Per-request upstream timeout in seconds (default `300`). |
+| `MAX_CONCURRENT_INFERENCE` | Maximum concurrent upstream inference requests (default `64`). |
+| `INFERENCE_QUEUE_TIMEOUT` | Maximum seconds to wait for an inference slot before returning `503` (default `10.0`). |
+| `INFLUX_URL` | InfluxDB v2 write endpoint URL. Unset or blank disables telemetry. |
+| `INFLUX_TOKEN` | InfluxDB write token. Ignored when `INFLUX_TOKEN_FILE` is set. |
+| `INFLUX_TOKEN_FILE` | Path to a UTF-8 file containing the InfluxDB write token (leading/trailing whitespace stripped). Takes precedence over `INFLUX_TOKEN`. |
+| `HOST_NAME` | `host` tag reported in InfluxDB telemetry. Defaults to the system/container hostname when unset or blank. |
+| `METRICS_TOKEN` | Shared secret for `GET /metrics` via the `X-Clef-Metrics-Token` header. Ignored when `METRICS_TOKEN_FILE` is set. |
+| `METRICS_TOKEN_FILE` | Path to a UTF-8 file containing the metrics token (whitespace stripped). Takes precedence over `METRICS_TOKEN`. |
 
-The API facade is reachable at `http://10.9.0.32:18100` from the private network and at `http://127.0.0.1:18100` on the host. The model service remains on the Docker network and is not exposed by this facade. The public `clef.create360.ai` hostname redirects HTTP requests to HTTPS; its ACME HTTP-01 token path is served from the mounted challenge webroot during certificate issuance.
+## Backends (`decision` vs `generative`)
 
-Browser CORS allows all origins for `GET`, `POST`, and `OPTIONS`; credentialed browser requests and cookies are disabled. The API is public and does not require an API key.
+- `decision` (default): forwards `POST /v1/systemone` directly to `llama.cpp` running `clef-flash`, scoring all questions in a single forward pass.
+- `generative`: translates each question in `POST /v1/systemone` into a concurrent `POST /v1/chat/completions` call (`max_tokens: 1`, `temperature: 0`, `logprobs: true`, `chat_template_kwargs: {enable_thinking: false}`) with a shared `images -> STATE` user prefix for prompt caching, returning the same `/v1/systemone` response fields.
 
-```sh
-docker network create clef-flash-api
-docker network connect clef-flash-api clef-flash-service
-docker build -t local/clef-flash-api:1.0.2-legend .
-docker run -d \
-  --name clef-flash-api \
-  --restart unless-stopped \
-  --network clef-flash-api \
-  -e LLAMA_SERVER_URL=http://clef-flash-service:8080 \
-  -v /usr/share/nginx/html:/acme-root:ro \
-  -p 127.0.0.1:18100:8000 \
-  -p 10.9.0.32:18100:8000 \
-  local/clef-flash-api:1.0.2-legend
-```
+Differences to note when running `generative` (for example Gemma 4 E4B):
 
-The public endpoint currently has no API-key authentication. Place it behind an access policy when callers need to be restricted.
+- Probabilities are normalized from exact first-token `top_logprobs` matches against unambiguous labels (`A`–`T` for `choice`, `0`–`9` for `score`, `yes`/`no` for `noul`) and are not calibrated. If total matched probability coverage is below `CLEF_GENERATIVE_MIN_COVERAGE` (default `0.5`), the facade returns HTTP `502` (`unusable_model_output`) instead of falling back to a uniform distribution.
+- `confidence` is `max(probabilities)` rather than a decision-head confidence score.
+- Option order can affect answers (`CLEF_GENERATIVE_ORDER_AVERAGE=1` averages forward and reversed orders for `choice` and `score`, doubling upstream calls for those types).
+- Each question makes its own upstream call (one `inference_semaphore` slot per `/v1/systemone` request, fan-out bounded by `CLEF_GENERATIVE_MAX_PARALLEL_CALLS=4` per request and `CLEF_GENERATIVE_MAX_UPSTREAM_CALLS=8` process-wide), so multi-question requests are slower and `usage.input_tokens` is the sum of `prompt_tokens` across calls.
+- Option counts above `CLEF_GENERATIVE_MAX_OPTIONS` (default `20`, max `26`; `decision` mode allows up to `255` choice options) return `400` (`too_many_options`). Question counts above `CLEF_GENERATIVE_MAX_QUESTIONS` (default `32`) return `400` (`too_many_questions`).
+
+## Observability and probes
+
+- `GET /metrics` exposes Prometheus text format metrics (`clef_requests_total`, `clef_inflight_requests`, `clef_waiting_requests`, `clef_upstream_latency_seconds`, `clef_telemetry_errors_total`, and `clef_probe_requests_total`). It is hidden from `/openapi.json` and returns `404` unless a metrics token is configured and matched by `X-Clef-Metrics-Token`.
+- Requests to `POST /v1/systemone` with header `X-Clef-Probe: 1` run inference normally, add `probe=true` to InfluxDB telemetry tags, and increment `clef_probe_requests_total` instead of `clef_requests_total`.
+
+## Deployment
+
+The image is built from this directory (`Dockerfile`, `builder` -> `runner`,
+base pinned by digest, dependencies pinned by `constraints.txt`) and run by the
+repository's `compose.yaml`; see `docs/DEPLOY.md`.
+
+The container listens on 8000, published on host loopback only. The host nginx
+enforces the API key and overwrites `X-Forwarded-For` with the real peer, so
+uvicorn trusts forwarded headers from any hop. The public hostname redirects
+HTTP to HTTPS; its ACME HTTP-01 token path is served from the mounted challenge
+webroot during certificate issuance.
+
+Browser CORS allows all origins for `GET`, `POST`, and `OPTIONS`; credentialed
+browser requests and cookies are disabled.

@@ -3,8 +3,8 @@
 This repository documents the primary production Decision API. The public API
 is exposed through the external hostname `https://clef.create360.ai`.
 
-`10.9.0.32` is the private internal host that runs the production containers.
-It is not the public API address.
+The production containers run on a private host; clients use only the public
+hostname.
 
 ## Public API
 
@@ -14,52 +14,71 @@ It is not the public API address.
 - Health: https://clef.create360.ai/health
 - Inference: POST https://clef.create360.ai/v1/systemone
 
-The public hostname routes to the API facade. Clients should use the public
-hostname and should not depend on the private host address or loopback ports.
+Inference requires an API key, sent as `Authorization: Bearer <key>` or
+`X-API-Key: <key>`. Requests without a valid key get `401`. The health and
+documentation paths are public. There is no web frontend; `/docs` and `/redoc`
+are the generated API references.
 
-## Internal production deployment
-
-The current production path on the private host is:
+## Deployment
 
 ```text
-External client
-    |
-    v
-https://clef.create360.ai
-    |
-    v
-clef-flash-api facade       127.0.0.1:18100 -> container:8000
-    |
-    v
-clef-flash-service llama.cpp 127.0.0.1:18080 -> container:8080
+client --HTTPS--> host nginx (TLS, API key) --> 127.0.0.1:18100 clef-flash-api
+                                                   |
+                                                   v
+                                         clef-flash-service (llama.cpp, GPU)
+                                         127.0.0.1:18080
 ```
 
-Current runtime facts:
+Both containers run from `compose.yaml`; both ports are published on host
+loopback only, so nginx is the only public path. See
+[docs/DEPLOY.md](docs/DEPLOY.md) for first-time setup, the nginx vhost
+template, model checksums, upgrades and rollback.
 
-- Private host: `10.9.0.32`
-- API facade container: `clef-flash-api`
-- Model backend container: `clef-flash-service`
-- API facade loopback port: `18100`
-- Model backend loopback port: `18080`
-- Current model: D3 `vllm-d3-flash-Q4_K_M.gguf`
-- Current projector: `mmproj-vllm-d3-flash-Q8_0.gguf`
-- GPU: NVIDIA RTX A4000
+- Models: default `Cloudflare_clef-flash-Q4_K_M.gguf` with
+  `mmproj-Cloudflare_clef-flash-f16.gguf` (`bartowski/Cloudflare_clef-flash-GGUF`,
+  checksums in `deploy/models/clef-flash.sha256`); optional generative backend
+  `gemma-4-E4B-it-Q4_K_M.gguf` with `mmproj-F16.gguf`
+  (`unsloth/gemma-4-E4B-it-GGUF`, checksums in `deploy/models/gemma-4-e4b.sha256`,
+  enabled via `compose.gemma.yaml`).
+- Backend image: `ghcr.io/ggml-org/llama.cpp`, pinned by digest in
+  `compose.yaml`.
+- Facade image: built from `clef-flash-api/` (`local/clef-flash-api:<tag>`).
+- Health watchdog: `deploy/watchdog/`. Load benchmark: `bench/`.
+- Operations notes and measurements: `docs/OPTIMIZATION.md`.
 
-## Model switching
+## Backends
 
-The host has a guarded switch helper. It keeps the public hostname and both
-internal ports unchanged, waits for backend and API health, sends a System One
-smoke request, and restores the previous model automatically when validation
-fails.
+The facade supports two backends selected by `CLEF_BACKEND`:
 
-```sh
-ssh 10.9.0.32 /home/human/bin/clef-model-switch status
-ssh 10.9.0.32 /home/human/bin/clef-model-switch d3
-ssh 10.9.0.32 /home/human/bin/clef-model-switch clef
-```
+- `decision` (default, `compose.yaml`): forwards `/v1/systemone` directly to
+  `clef-flash` on `llama.cpp`, evaluating all questions in one forward pass.
+- `generative` (`compose.yaml` + `compose.gemma.yaml`, e.g. Gemma 4 E4B):
+  translates each question into a `max_tokens=1` `/v1/chat/completions` call
+  with `top_logprobs` and maps token log-probabilities back into the exact same
+  `/v1/systemone` response schema.
 
-Use `d3` for the current production model and `clef` to switch back to the
-rollback model.
+Behavioral differences under `generative`:
+
+- Probabilities come from exact-matching first-token `top_logprobs` against
+  unambiguous labels (`A`–`T` for `choice`, `0`–`9` for `score`, `yes`/`no`
+  for `noul`) and are not calibrated like a decision head. When matched
+  probability coverage falls below `CLEF_GENERATIVE_MIN_COVERAGE` (default
+  `0.5`), the facade returns HTTP `502` (`unusable_model_output`) instead of a
+  uniform fallback.
+- `confidence` is `max(probabilities)` rather than a decision-head confidence.
+- Option order can influence answers; `CLEF_GENERATIVE_ORDER_AVERAGE=1` averages
+  forward and reversed option order for `choice` and `score` (`noul` unchanged).
+- Multi-question requests issue one upstream call per question concurrently
+  (bounded by `CLEF_GENERATIVE_MAX_PARALLEL_CALLS=4` per request and
+  `CLEF_GENERATIVE_MAX_UPSTREAM_CALLS=8` process-wide, sharing the
+  `images + STATE` prefix for prompt caching), so they are slower than
+  single-pass decision inference and `usage.input_tokens` sums all calls.
+- `CLEF_GENERATIVE_MAX_OPTIONS` defaults to `20` (max `26`; `decision` mode
+  supports up to `255` choice options) and returns HTTP `400`
+  (`too_many_options`). `CLEF_GENERATIVE_MAX_QUESTIONS` defaults to `32` and
+  returns HTTP `400` (`too_many_questions`).
+
+See [docs/DEPLOY.md](docs/DEPLOY.md) for switching and rollback steps.
 
 ## API contract
 
@@ -114,6 +133,6 @@ including state, instructions, criteria, and image tokens, must fit within one
 
 ## Repository notes
 
-Model weights and virtual environments remain external to Git. Keep runtime
-secrets outside the repository. Validate the public health endpoint and a
-representative `/v1/systemone` request after deployment or model switching.
+Model weights, `.env` and secret files stay outside Git. After a deployment or
+model change, check the public health endpoint, a keyed `/v1/systemone`
+request, and the golden answers (`bench/clef_bench.py golden diff`).

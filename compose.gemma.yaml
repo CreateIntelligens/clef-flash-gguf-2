@@ -1,0 +1,50 @@
+# Compose override for running Gemma 4 E4B as the generative backend behind
+# the /v1/systemone facade.
+#
+# Usage:
+#   1. In .env, set:
+#        COMPOSE_FILE=compose.yaml:compose.gemma.yaml
+#        CLEF_MODEL_DIR=/home/human/models/gemma-4-e4b-it-unsloth
+#        CLEF_MODEL_FILE=gemma-4-E4B-it-Q4_K_M.gguf
+#        CLEF_MMPROJ_FILE=mmproj-F16.gguf
+#        CLEF_CTX_SIZE=16384
+#        CLEF_PARALLEL=2
+#   2. Watchdog defaults to CLEF_LLAMA_PROBE=auto (detects /v1/systemone 404
+#      and switches to chat+logprobs automatically); if you pinned it to
+#      systemone, switch it to auto or chat.
+#   3. To roll back to clef-flash, remove COMPOSE_FILE from .env, restore the
+#      clef model variables, and run `docker compose up -d`.
+
+services:
+  llama:
+    command:
+      - -m
+      - /models/${CLEF_MODEL_FILE:-gemma-4-E4B-it-Q4_K_M.gguf}
+      - --mmproj
+      - /models/${CLEF_MMPROJ_FILE:-mmproj-F16.gguf}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --ctx-size
+      - "${CLEF_CTX_SIZE:-16384}"
+      - --parallel
+      - "${CLEF_PARALLEL:-2}"
+      - --n-gpu-layers
+      - "99"
+      - --jinja
+      - --reasoning-budget
+      - "0"
+      - --metrics
+
+  api:
+    environment:
+      CLEF_BACKEND: generative
+      CLEF_MODEL_TAG: ${CLEF_MODEL_TAG:-gemma-4-e4b}
+      CLEF_GENERATIVE_ORDER_AVERAGE: ${CLEF_GENERATIVE_ORDER_AVERAGE:-0}
+      CLEF_GENERATIVE_TOP_N: ${CLEF_GENERATIVE_TOP_N:-20}
+      CLEF_GENERATIVE_MAX_OPTIONS: ${CLEF_GENERATIVE_MAX_OPTIONS:-20}
+      CLEF_GENERATIVE_MIN_COVERAGE: ${CLEF_GENERATIVE_MIN_COVERAGE:-0.5}
+      CLEF_GENERATIVE_MAX_PARALLEL_CALLS: ${CLEF_GENERATIVE_MAX_PARALLEL_CALLS:-4}
+      CLEF_GENERATIVE_MAX_UPSTREAM_CALLS: ${CLEF_GENERATIVE_MAX_UPSTREAM_CALLS:-8}
+      CLEF_GENERATIVE_MAX_QUESTIONS: ${CLEF_GENERATIVE_MAX_QUESTIONS:-32}

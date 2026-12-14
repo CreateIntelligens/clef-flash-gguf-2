@@ -269,9 +269,8 @@ def main():
         print(f"{C_GREEN}{C_BOLD}🎉 恭喜！所有 Clef-Flash GGUF 模型與多模態檔案已準備齊全！{C_RESET}")
         print("=" * 66)
         print(f"\n{C_BOLD}💡 下一步：啟動推論服務{C_RESET}")
-        print(f"  方式 1 (Docker Compose):\n    {C_CYAN}docker compose up -d{C_RESET}")
-        print(f"  方式 2 (原生 Python + llama-server):\n    {C_CYAN}pip install -r requirements.txt && python3 api_server.py{C_RESET}")
-        print(f"  推論測試腳本:\n    {C_CYAN}python3 scripts/test_inference.py{C_RESET}\n")
+        print(f"  校驗模型:\n    {C_CYAN}deploy/verify-models.sh {models_dir}{C_RESET}")
+        print(f"  啟動 (見 docs/DEPLOY.md):\n    {C_CYAN}docker compose up -d{C_RESET}\n")
         sys.exit(0)
     else:
         print(f"{C_RED}{C_BOLD}❌ 模型檔案檢查或下載未完成，請檢查網路後重新執行。{C_RESET}")
