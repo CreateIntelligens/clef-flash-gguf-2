@@ -1,6 +1,6 @@
 # Clef Flash watchdog
 
-每分鐘檢查 llama 的 `/health`，再各打一次 llama 與 API 的 `/v1/systemone`。兩個推論探針使用模型切換工具的同一份 smoke test，帶有 `X-Clef-Probe: 1`，並以 HTTP 200 且 JSON 含 `answers` 為成功。經 API 的探針仍會計入推論流量。watchdog 以 root 執行，Telegraf 只讀結果檔。
+每分鐘檢查 llama 的 `/health`，再各打一次 llama 與 API 的推論探針。預設（`CLEF_LLAMA_PROBE=systemone`）兩邊都打 `/v1/systemone`，帶有 `X-Clef-Probe: 1`，並以 HTTP 200 且 JSON 含 `answers` 為成功。當 llama 跑生成式模型（例如 Gemma 4 E4B，沒有 `/v1/systemone`）時，將 `CLEF_LLAMA_PROBE` 改設為 `chat`：llama 直接探針改打 `POST /v1/chat/completions`（簡短 user 訊息、`max_tokens: 1`、`chat_template_kwargs.enable_thinking: false`，以 HTTP 200 且 `choices` 非空為成功），API 探針仍打 `/v1/systemone` 驗證轉接層。兩種模式都共用相同的「載入中」（HTTP 503 載入訊息）判定。經 API 的探針帶有 `X-Clef-Probe: 1`（facade 會分流計數）。watchdog 以 root 執行，Telegraf 只讀結果檔。
 
 ## 安裝與試跑
 
@@ -53,6 +53,8 @@ sudo systemctl edit clef-flash-watchdog.service
 ```ini
 [Service]
 Environment=CLEF_WATCHDOG_DRY_RUN=0
+# 若後端改跑 Gemma 等生成式模型，另加：
+# Environment=CLEF_LLAMA_PROBE=chat
 ```
 
 ```sh

@@ -29,6 +29,7 @@ DAY = 86400
 RECOVERY_TIMEOUT = 600
 RECENT_ROUNDS = 16
 STATES = {"ok", "loading", "grace", "llama_fail", "api_fail"}
+LLAMA_PROBES = {"systemone", "chat"}
 IPV4_LOOPBACK = ipaddress.IPv4Address(INADDR_LOOPBACK)
 CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 CONTAINER_CGROUP = re.compile(r"/(?:docker-([0-9a-f]{64})\.scope|docker/([0-9a-f]{64}))(?=/|$)")
@@ -56,6 +57,13 @@ SMOKE_PAYLOAD = {
         },
     },
 }
+CHAT_SMOKE_PAYLOAD = {
+    "model": "clef-flash",
+    "messages": [{"role": "user", "content": "Reply ok."}],
+    "max_tokens": 1,
+    "temperature": 0,
+    "chat_template_kwargs": {"enable_thinking": False},
+}
 
 
 @dataclass(frozen=True)
@@ -71,6 +79,7 @@ class Config:
     restart_limit: int = 3
     grace: int = 900
     max_loading: int = 1200
+    llama_probe: str = "systemone"
 
     @classmethod
     def from_env(cls):
@@ -89,6 +98,9 @@ class Config:
         dry_run = os.environ.get("CLEF_WATCHDOG_DRY_RUN", "1")
         if dry_run not in {"0", "1"}:
             raise ValueError("CLEF_WATCHDOG_DRY_RUN must be 0 or 1")
+        llama_probe = os.environ.get("CLEF_LLAMA_PROBE", cls.llama_probe).strip()
+        if llama_probe not in LLAMA_PROBES:
+            raise ValueError("CLEF_LLAMA_PROBE must be systemone or chat")
         llama = os.environ.get("CLEF_LLAMA_CONTAINER", cls.llama_name)
         api = os.environ.get("CLEF_API_CONTAINER", cls.api_name)
         if llama == api or any(
@@ -107,6 +119,7 @@ class Config:
             restart_limit=number("CLEF_RESTART_LIMIT_24H", cls.restart_limit, 1),
             grace=number("CLEF_STARTUP_GRACE_SECONDS", cls.grace),
             max_loading=number("CLEF_MAX_LOADING_SECONDS", cls.max_loading, 1),
+            llama_probe=llama_probe,
         )
 
 
@@ -135,6 +148,17 @@ class Probe:
         except ValueError:
             return False
         return isinstance(result, dict) and "answers" in result
+
+    @property
+    def chat_ok(self):
+        if self.status != 200:
+            return False
+        try:
+            result = json.loads(self.body)
+        except ValueError:
+            return False
+        choices = result.get("choices") if isinstance(result, dict) else None
+        return isinstance(choices, list) and len(choices) > 0
 
 
 class NoRedirects(HTTPRedirectHandler):
@@ -336,8 +360,11 @@ def save_state(path, state):
     atomic_write(path, json.dumps(asdict(state)) + "\n", 0o600)
 
 
-def classify(llama_probe, llama_inference, api_probe, containers, now, grace):
-    llama_ok = llama_probe.status == 200 and llama_inference.inference_ok
+def classify(llama_probe, llama_inference, api_probe, containers, now, grace, llama_probe_mode="systemone"):
+    llama_inf_ok = (
+        llama_inference.chat_ok if llama_probe_mode == "chat" else llama_inference.inference_ok
+    )
+    llama_ok = llama_probe.status == 200 and llama_inf_ok
     if llama_ok and api_probe.inference_ok:
         return "ok"
     if llama_probe.loading or llama_inference.loading or (not llama_ok and api_probe.loading):
@@ -511,11 +538,20 @@ def run_round(config):
     llama_probe = http_probe(f"{config.llama_url}/health", timeout=5)
     llama_inference = api_probe = None
     if state.recovery is None:
-        payload = json.dumps(SMOKE_PAYLOAD).encode()
-        llama_inference = http_probe(f"{config.llama_url}/v1/systemone", timeout=10,
-                                     payload=payload)
-        api_probe = http_probe(f"{config.api_url}/v1/systemone", timeout=15,
-                               payload=payload)
+        api_payload = json.dumps(SMOKE_PAYLOAD).encode()
+        if config.llama_probe == "chat":
+            llama_inference = http_probe(
+                f"{config.llama_url}/v1/chat/completions",
+                timeout=10,
+                payload=json.dumps(CHAT_SMOKE_PAYLOAD).encode(),
+            )
+        else:
+            llama_inference = http_probe(
+                f"{config.llama_url}/v1/systemone",
+                timeout=10,
+                payload=api_payload,
+            )
+        api_probe = http_probe(f"{config.api_url}/v1/systemone", timeout=15, payload=api_payload)
     llama, api = (inspect_container(name) for name in (config.llama_name, config.api_name))
     now = time.time()
     state.live.prune(now)
@@ -524,7 +560,15 @@ def run_round(config):
     if state.recovery is not None:
         result = "loading" if llama_probe.loading else "grace"
     else:
-        result = classify(llama_probe, llama_inference, api_probe, (llama, api), now, config.grace)
+        result = classify(
+            llama_probe,
+            llama_inference,
+            api_probe,
+            (llama, api),
+            now,
+            config.grace,
+            llama_probe_mode=config.llama_probe,
+        )
     result = state.apply_loading_limit(result, now, config.max_loading, llama)
     state.record(result)
     if state.recovery is not None:
@@ -536,6 +580,11 @@ def run_round(config):
     crit = len(history.times) >= config.restart_limit
     llama_ms = round(llama_probe.latency_ms, 2)
     llama_inference_ms = round(llama_inference.latency_ms, 2) if llama_inference else None
+    llama_inference_ok = None
+    if llama_inference is not None:
+        llama_inference_ok = (
+            llama_inference.chat_ok if config.llama_probe == "chat" else llama_inference.inference_ok
+        )
     api_ms = round(api_probe.latency_ms, 2) if api_probe else None
     print(f"{'CRIT ' if crit else ''}state={result} llama_ms={llama_ms} "
           f"llama_inference_ms={llama_inference_ms if llama_inference_ms is not None else 'skipped'} "
@@ -547,7 +596,7 @@ def run_round(config):
         "state": result,
         "llama_probe_ms": llama_ms,
         "llama_inference_ms": llama_inference_ms,
-        "llama_inference_ok": llama_inference.inference_ok if llama_inference else None,
+        "llama_inference_ok": llama_inference_ok,
         "api_probe_ms": api_ms,
         "consecutive_failures": state.consecutive_failures,
         "restarts_total": history.total,
