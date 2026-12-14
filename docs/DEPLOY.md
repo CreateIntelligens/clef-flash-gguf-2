@@ -14,10 +14,12 @@ frontend.
 ## First-time setup
 
 1. Models. Download with `python3 install.py --models-dir <dir>` (source
-   `bartowski/Cloudflare_clef-flash-GGUF`), then check them:
+   `bartowski/Cloudflare_clef-flash-GGUF`), then check them against the
+   per-model checksum list in `deploy/models/`:
 
    ```sh
-   deploy/verify-models.sh <dir>
+   deploy/verify-models.sh <dir>              # defaults to clef-flash
+   deploy/verify-models.sh <dir> gemma-4-e4b  # for Gemma 4 E4B
    ```
 
 2. `.env`. Copy `.env.example` to `.env` next to `compose.yaml` and set
@@ -93,6 +95,63 @@ Set `CLEF_CTX_SIZE`, `CLEF_PARALLEL`, `CLEF_BATCH_SIZE`, `CLEF_UBATCH_SIZE`,
 `docker compose up -d llama`. Per-slot context is `CLEF_CTX_SIZE / CLEF_PARALLEL`;
 keep it at or above the largest request you accept. Record a golden diff
 before and after.
+
+## Switching backends (clef-flash <-> Gemma 4 E4B)
+
+`compose.yaml` defaults to `clef-flash` (`CLEF_BACKEND=decision`). To run Gemma 4 E4B (`CLEF_BACKEND=generative`) behind the same `/v1/systemone` client contract without changing callers, layer `compose.gemma.yaml`.
+
+### Switch to Gemma 4 E4B
+
+1. Verify the Gemma GGUF files (`unsloth/gemma-4-E4B-it-GGUF`, checksums in `deploy/models/gemma-4-e4b.sha256`):
+
+   ```sh
+   deploy/verify-models.sh /home/human/models/gemma-4-e4b-it-unsloth gemma-4-e4b
+   ```
+
+2. Update `.env` to enable `compose.gemma.yaml` and point at the Gemma weights (see `.env.example` Preset B):
+
+   ```dotenv
+   COMPOSE_FILE=compose.yaml:compose.gemma.yaml
+   CLEF_MODEL_DIR=/home/human/models/gemma-4-e4b-it-unsloth
+   CLEF_MODEL_FILE=gemma-4-E4B-it-Q4_K_M.gguf
+   CLEF_MMPROJ_FILE=mmproj-F16.gguf
+   CLEF_CTX_SIZE=16384
+   CLEF_PARALLEL=2
+   CLEF_MODEL_TAG=gemma-4-e4b
+   CLEF_GENERATIVE_ORDER_AVERAGE=0
+   ```
+
+3. Switch the watchdog to `chat` probe mode before restarting llama, because Gemma's `llama.cpp` server does not expose `/v1/systemone`:
+
+   ```sh
+   sudo systemctl edit clef-flash-watchdog.service
+   # Add under [Service]: Environment=CLEF_LLAMA_PROBE=chat
+   sudo systemctl daemon-reload
+   ```
+
+4. Build the facade image on a new `CLEF_API_TAG` if needed (`docker compose build api`), then apply:
+
+   ```sh
+   docker compose up -d
+   ```
+
+5. Verify `/health`, a keyed `POST /v1/systemone`, watchdog `state=ok`, and record golden / sweep benchmarks against the facade (`http://127.0.0.1:18100 --probe`) rather than `18080`.
+
+### Rollback to clef-flash
+
+1. Remove `COMPOSE_FILE` from `.env`, restore `CLEF_MODEL_DIR` and the clef-flash model settings (and clear `CLEF_MODEL_TAG` if overridden).
+2. Switch the watchdog drop-in back to `Environment=CLEF_LLAMA_PROBE=systemone` and run `sudo systemctl daemon-reload`.
+3. Apply with `docker compose up -d` and verify `/health`, `/v1/systemone`, golden answers, and watchdog `state=ok`.
+
+### Contract differences (`decision` vs `generative`)
+
+Response field sets remain identical (`model` stays `"clef-flash"`, `choice` has `{type, choice, probabilities, confidence}`, `noul` has `{type, noul}`, `score` has `{type, score, legend, probabilities, confidence}`, `usage` has `{input_tokens, output_tokens: 0}`), but callers should be aware of behavioral differences:
+
+- Uncalibrated token probabilities: probabilities are derived by prefix-matching and normalizing the first generated token's `top_logprobs` rather than from a calibrated decision head. If no token in `top_logprobs` matches any option, the facade falls back to a uniform distribution and logs a warning.
+- Confidence definition: `confidence` is `max(probabilities.values())` (highest option probability), not clef-flash's native decision-head confidence.
+- Option order sensitivity: generative models can shift answers when option order changes. Setting `CLEF_GENERATIVE_ORDER_AVERAGE=1` averages forward and reversed option order for `choice` and `score` (`noul` is unaffected), at 2x the upstream calls for those question types.
+- Per-question upstream calls and latency: `decision` evaluates all questions in one forward pass, whereas `generative` sends one `/v1/chat/completions` call per question concurrently via `asyncio.gather` (sharing the `images + STATE` prefix for prompt cache reuse). Multi-question requests are slower and `usage.input_tokens` is the sum of `prompt_tokens` across all calls.
+- Option count limit: `CLEF_GENERATIVE_MAX_OPTIONS` (default `20`) rejects `choice` or `score` questions exceeding the limit with HTTP `400` (`too_many_options`).
 
 ## Rollback
 

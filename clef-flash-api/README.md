@@ -87,7 +87,7 @@ Example structured score answer:
 
 | Status | Meaning |
 | --- | --- |
-| 400 | The request was rejected (for example, invalid UTF-8 characters such as lone surrogates, or input beyond the 4,096-token physical batch). |
+| 400 | The request was rejected (for example, invalid UTF-8 characters such as lone surrogates, input beyond the physical batch or model context size, or too many options in generative mode). |
 | 422 | The request body failed API validation. |
 | 500 | Backend inference or unexpected facade failure. |
 | 501 | The model does not support the requested input. |
@@ -100,6 +100,11 @@ Example structured score answer:
 | Variable | Description |
 | --- | --- |
 | `LLAMA_SERVER_URL` | Upstream `llama.cpp` server base URL. |
+| `CLEF_BACKEND` | Backend mode: `decision` (default, proxies `/v1/systemone`) or `generative` (translates questions to `/v1/chat/completions` with `top_logprobs`). |
+| `CLEF_MODEL_TAG` | `model` tag reported to InfluxDB telemetry (default `clef-flash`; HTTP response `model` stays `clef-flash`). |
+| `CLEF_GENERATIVE_TOP_N` | `top_logprobs` requested in `generative` mode (default `20`). |
+| `CLEF_GENERATIVE_ORDER_AVERAGE` | Set to `1` in `generative` mode to run forward and reversed option orders for `choice` and `score` and average probabilities (`noul` unaffected; default `0`). |
+| `CLEF_GENERATIVE_MAX_OPTIONS` | Maximum `choice` options or `score` levels allowed in `generative` mode before returning `400` `too_many_options` (default `20`). |
 | `REQUEST_TIMEOUT_SECONDS` | Per-request upstream timeout in seconds (default `300`). |
 | `MAX_CONCURRENT_INFERENCE` | Maximum concurrent upstream inference requests (default `64`). |
 | `INFERENCE_QUEUE_TIMEOUT` | Maximum seconds to wait for an inference slot before returning `503` (default `10.0`). |
@@ -109,6 +114,19 @@ Example structured score answer:
 | `HOST_NAME` | `host` tag reported in InfluxDB telemetry. Defaults to the system/container hostname when unset or blank. |
 | `METRICS_TOKEN` | Shared secret for `GET /metrics` via the `X-Clef-Metrics-Token` header. Ignored when `METRICS_TOKEN_FILE` is set. |
 | `METRICS_TOKEN_FILE` | Path to a UTF-8 file containing the metrics token (whitespace stripped). Takes precedence over `METRICS_TOKEN`. |
+
+## Backends (`decision` vs `generative`)
+
+- `decision` (default): forwards `POST /v1/systemone` directly to `llama.cpp` running `clef-flash`, scoring all questions in a single forward pass.
+- `generative`: translates each question in `POST /v1/systemone` into a concurrent `POST /v1/chat/completions` call (`max_tokens: 1`, `temperature: 0`, `logprobs: true`, `chat_template_kwargs: {enable_thinking: false}`) with a shared `images -> STATE` user prefix for prompt caching, returning the same `/v1/systemone` response fields.
+
+Differences to note when running `generative` (for example Gemma 4 E4B):
+
+- Probabilities are normalized from first-token `top_logprobs` prefix matches and are not calibrated; if no token matches any option, the facade falls back to a uniform distribution and logs a warning.
+- `confidence` is `max(probabilities)` rather than a decision-head confidence score.
+- Option order can affect answers (`CLEF_GENERATIVE_ORDER_AVERAGE=1` averages forward and reversed orders for `choice` and `score`, doubling upstream calls for those types).
+- Each question makes its own upstream call (one semaphore slot per `/v1/systemone` request), so multi-question requests are slower and `usage.input_tokens` is the sum of `prompt_tokens` across calls.
+- Option counts above `CLEF_GENERATIVE_MAX_OPTIONS` (default `20`) return `400` (`too_many_options`).
 
 ## Observability and probes
 

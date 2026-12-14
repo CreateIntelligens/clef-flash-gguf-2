@@ -94,6 +94,29 @@ Record sequential responses for a fixed payload set (default first 50 payloads) 
 
 Fine-grained thresholds can be overridden independently with `--noul-threshold`, `--score-threshold`, and `--prob-threshold`. If `-o` / `--output` is omitted for `golden diff`, the diff JSON is written to `file_a`'s directory (not the current working directory). Exit code is `0` when all questions pass and `1` when any item exceeds threshold.
 
+### Benchmarking the generative backend (Gemma)
+
+When the facade runs with `CLEF_BACKEND=generative` (for example Gemma 4 E4B via `compose.gemma.yaml`), the underlying `llama.cpp` server does not expose `/v1/systemone`. Target the API facade on `http://127.0.0.1:18100` instead of `18080`, and pass `--probe` so requests send `X-Clef-Probe: 1` (tagging telemetry `probe=true` and separating counts into `clef_probe_requests_total`):
+
+```sh
+.venv/bin/python bench/clef_bench.py golden record \
+  --target http://127.0.0.1:18100 \
+  --probe \
+  --payloads bench-payloads.jsonl \
+  --limit 50 \
+  --output results/golden-gemma.json
+
+.venv/bin/python bench/clef_bench.py sweep \
+  --target http://127.0.0.1:18100 \
+  --probe \
+  --payloads bench-payloads.jsonl \
+  --concurrency 1,2,4,8 \
+  --duration 60 \
+  --output results/sweep-gemma.json
+```
+
+Re-calibrate `--token-scale` when generating payloads for a different model or tokenizer by checking `actual_input_tokens_p50/p90/p99` from `golden record`.
+
 ## Safety limits (always enabled)
 
 All load-generating commands (`sweep`, `open`, `golden record`) enforce mandatory safety ceilings that can be tuned but cannot be disabled:

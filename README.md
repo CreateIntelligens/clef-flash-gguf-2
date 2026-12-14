@@ -34,14 +34,44 @@ loopback only, so nginx is the only public path. See
 [docs/DEPLOY.md](docs/DEPLOY.md) for first-time setup, the nginx vhost
 template, model checksums, upgrades and rollback.
 
-- Model: `Cloudflare_clef-flash-Q4_K_M.gguf` with
-  `mmproj-Cloudflare_clef-flash-f16.gguf`, from
-  `bartowski/Cloudflare_clef-flash-GGUF`; checksums in `deploy/models.sha256`.
+- Models: default `Cloudflare_clef-flash-Q4_K_M.gguf` with
+  `mmproj-Cloudflare_clef-flash-f16.gguf` (`bartowski/Cloudflare_clef-flash-GGUF`,
+  checksums in `deploy/models/clef-flash.sha256`); optional generative backend
+  `gemma-4-E4B-it-Q4_K_M.gguf` with `mmproj-F16.gguf`
+  (`unsloth/gemma-4-E4B-it-GGUF`, checksums in `deploy/models/gemma-4-e4b.sha256`,
+  enabled via `compose.gemma.yaml`).
 - Backend image: `ghcr.io/ggml-org/llama.cpp`, pinned by digest in
   `compose.yaml`.
 - Facade image: built from `clef-flash-api/` (`local/clef-flash-api:<tag>`).
 - Health watchdog: `deploy/watchdog/`. Load benchmark: `bench/`.
 - Operations notes and measurements: `docs/OPTIMIZATION.md`.
+
+## Backends
+
+The facade supports two backends selected by `CLEF_BACKEND`:
+
+- `decision` (default, `compose.yaml`): forwards `/v1/systemone` directly to
+  `clef-flash` on `llama.cpp`, evaluating all questions in one forward pass.
+- `generative` (`compose.yaml` + `compose.gemma.yaml`, e.g. Gemma 4 E4B):
+  translates each question into a `max_tokens=1` `/v1/chat/completions` call
+  with `top_logprobs` and maps token log-probabilities back into the exact same
+  `/v1/systemone` response schema.
+
+Behavioral differences under `generative`:
+
+- Probabilities come from first-token `top_logprobs` normalization and are not
+  calibrated like a decision head (unmatched logprobs fall back to a uniform
+  distribution with a stderr warning).
+- `confidence` is `max(probabilities)` rather than a decision-head confidence.
+- Option order can influence answers; `CLEF_GENERATIVE_ORDER_AVERAGE=1` averages
+  forward and reversed option order for `choice` and `score` (`noul` unchanged).
+- Multi-question requests issue one upstream call per question concurrently
+  (sharing the `images + STATE` prefix for prompt caching), so they are slower
+  than single-pass decision inference and `usage.input_tokens` sums all calls.
+- `CLEF_GENERATIVE_MAX_OPTIONS` (default `20`) caps options per `choice`/`score`
+  question and returns HTTP `400` (`too_many_options`) when exceeded.
+
+See [docs/DEPLOY.md](docs/DEPLOY.md) for switching and rollback steps.
 
 ## API contract
 
