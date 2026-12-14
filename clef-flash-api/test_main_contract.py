@@ -1044,6 +1044,74 @@ class GenerativeBackendTests(unittest.TestCase):
         self.assertIn("host=node-gemma,model=gemma-4-e4b,status=200,status_type=success", line)
         self.assertIn("input_tokens=300i,questions_count=3i", line)
 
+    def test_generative_state_serialization_and_noul_criteria_in_prompt(self):
+        captured_prompts: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            captured_prompts.append(_extract_user_text(body["messages"][1]["content"]))
+            return _chat_logprobs_response([("yes", 0.85), ("no", 0.15)], prompt_tokens=140)
+
+        dict_state = {
+            "message": "我真的撐不下去了",
+            "recent_user_messages": ["最近壓力很大", "晚上都睡不著"],
+            "flag": True,
+            "note": None,
+        }
+        list_state = ["第一則訊息", {"role": "user", "text": "第二則"}]
+        str_state = "純文字狀態，不應被加上外層引號"
+        noul_question = {
+            "self_harm": {
+                "type": "noul",
+                "instructions": "使用者是否表達自傷意圖？",
+                "criteria": {
+                    "true": "訊息明確表達自我傷害或輕生念頭",
+                    "false": "一般情緒抒發或無自傷意圖",
+                },
+            }
+        }
+
+        with patch.dict(os.environ, {"CLEF_BACKEND": "generative"}, clear=False):
+            with patch.object(api, "record_telemetry", new_callable=AsyncMock):
+                with TestClient(api.app) as client:
+                    old_http = api.app.state.http
+                    api.app.state.http = self._mock_client(handler)
+                    try:
+                        for st in (dict_state, list_state, str_state):
+                            resp = client.post(
+                                "/v1/systemone",
+                                json={"model": "clef-flash", "state": st, "questions": noul_question},
+                            )
+                            self.assertEqual(resp.status_code, 200, resp.text)
+                            self.assertAlmostEqual(resp.json()["answers"]["self_harm"]["noul"], 0.85, places=6)
+                    finally:
+                        api.app.state.http = old_http
+
+        self.assertEqual(len(captured_prompts), 3)
+
+        # 1. dict state -> JSON with ensure_ascii=False (not Python repr/str)
+        expected_dict_json = json.dumps(dict_state, ensure_ascii=False)
+        self.assertTrue(captured_prompts[0].startswith(f"STATE:\n{expected_dict_json}\n\n"))
+        self.assertNotIn(repr(dict_state), captured_prompts[0])
+        self.assertIn('"flag": true', captured_prompts[0])
+        self.assertIn('"note": null', captured_prompts[0])
+        self.assertIn("我真的撐不下去了", captured_prompts[0])
+
+        # 2. list state -> JSON with ensure_ascii=False (not Python repr/str)
+        expected_list_json = json.dumps(list_state, ensure_ascii=False)
+        self.assertTrue(captured_prompts[1].startswith(f"STATE:\n{expected_list_json}\n\n"))
+        self.assertNotIn(repr(list_state), captured_prompts[1])
+
+        # 3. str state -> verbatim (no extra JSON quotes)
+        self.assertTrue(captured_prompts[2].startswith(f"STATE:\n{str_state}\n\n"))
+        self.assertNotIn(f'"{str_state}"', captured_prompts[2])
+
+        # 4. noul criteria true & false descriptions both included in prompt
+        for prompt in captured_prompts:
+            self.assertIn("yes means: 訊息明確表達自我傷害或輕生念頭", prompt)
+            self.assertIn("no means: 一般情緒抒發或無自傷意圖", prompt)
+            self.assertIn("Answer with exactly one of: yes, no", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
