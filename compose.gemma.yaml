@@ -9,11 +9,11 @@
 #        CLEF_MMPROJ_FILE=mmproj-F16.gguf
 #        CLEF_CTX_SIZE=16384
 #        CLEF_PARALLEL=2
-#   2. Also switch the watchdog to CLEF_LLAMA_PROBE=chat (Gemma has no
-#      /v1/systemone endpoint on llama.cpp).
+#   2. Watchdog defaults to CLEF_LLAMA_PROBE=auto (detects /v1/systemone 404
+#      and switches to chat+logprobs automatically); if you pinned it to
+#      systemone, switch it to auto or chat.
 #   3. To roll back to clef-flash, remove COMPOSE_FILE from .env, restore the
-#      clef model variables, switch the watchdog back to CLEF_LLAMA_PROBE=systemone,
-#      and run `docker compose up -d`.
+#      clef model variables, and run `docker compose up -d`.
 
 services:
   llama:
@@ -44,3 +44,7 @@ services:
       CLEF_GENERATIVE_ORDER_AVERAGE: ${CLEF_GENERATIVE_ORDER_AVERAGE:-0}
       CLEF_GENERATIVE_TOP_N: ${CLEF_GENERATIVE_TOP_N:-20}
       CLEF_GENERATIVE_MAX_OPTIONS: ${CLEF_GENERATIVE_MAX_OPTIONS:-20}
+      CLEF_GENERATIVE_MIN_COVERAGE: ${CLEF_GENERATIVE_MIN_COVERAGE:-0.5}
+      CLEF_GENERATIVE_MAX_PARALLEL_CALLS: ${CLEF_GENERATIVE_MAX_PARALLEL_CALLS:-4}
+      CLEF_GENERATIVE_MAX_UPSTREAM_CALLS: ${CLEF_GENERATIVE_MAX_UPSTREAM_CALLS:-8}
+      CLEF_GENERATIVE_MAX_QUESTIONS: ${CLEF_GENERATIVE_MAX_QUESTIONS:-32}

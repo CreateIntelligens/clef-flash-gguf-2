@@ -87,11 +87,11 @@ Example structured score answer:
 
 | Status | Meaning |
 | --- | --- |
-| 400 | The request was rejected (for example, invalid UTF-8 characters such as lone surrogates, input beyond the physical batch or model context size, or too many options in generative mode). |
+| 400 | The request was rejected (for example, invalid UTF-8 characters such as lone surrogates, input beyond the physical batch or model context size, or too many options/questions in generative mode). |
 | 422 | The request body failed API validation. |
 | 500 | Backend inference or unexpected facade failure. |
 | 501 | The model does not support the requested input. |
-| 502 | The model backend returned an invalid response. |
+| 502 | The model backend returned an invalid response or unusable output (`unusable_model_output` when generative option logprob coverage is below `CLEF_GENERATIVE_MIN_COVERAGE`). |
 | 503 | The model backend is unavailable or the inference queue is full. |
 | 504 | The model backend timed out. |
 
@@ -104,7 +104,11 @@ Example structured score answer:
 | `CLEF_MODEL_TAG` | `model` tag reported to InfluxDB telemetry (default `clef-flash`; HTTP response `model` stays `clef-flash`). |
 | `CLEF_GENERATIVE_TOP_N` | `top_logprobs` requested in `generative` mode (default `20`). |
 | `CLEF_GENERATIVE_ORDER_AVERAGE` | Set to `1` in `generative` mode to run forward and reversed option orders for `choice` and `score` and average probabilities (`noul` unaffected; default `0`). |
-| `CLEF_GENERATIVE_MAX_OPTIONS` | Maximum `choice` options or `score` levels allowed in `generative` mode before returning `400` `too_many_options` (default `20`). |
+| `CLEF_GENERATIVE_MAX_OPTIONS` | Maximum `choice` options or `score` levels allowed in `generative` mode before returning `400` `too_many_options` (default `20`, max `26`; `decision` mode allows up to `255` choice options). |
+| `CLEF_GENERATIVE_MIN_COVERAGE` | Minimum matched option probability sum in `top_logprobs` before returning `502` `unusable_model_output` (default `0.5`). |
+| `CLEF_GENERATIVE_MAX_PARALLEL_CALLS` | Maximum concurrent upstream calls per `/v1/systemone` request in `generative` mode (default `4`). |
+| `CLEF_GENERATIVE_MAX_UPSTREAM_CALLS` | Maximum concurrent upstream calls across the whole facade process in `generative` mode (default `8`). |
+| `CLEF_GENERATIVE_MAX_QUESTIONS` | Maximum questions per `/v1/systemone` request in `generative` mode before returning `400` `too_many_questions` (default `32`). |
 | `REQUEST_TIMEOUT_SECONDS` | Per-request upstream timeout in seconds (default `300`). |
 | `MAX_CONCURRENT_INFERENCE` | Maximum concurrent upstream inference requests (default `64`). |
 | `INFERENCE_QUEUE_TIMEOUT` | Maximum seconds to wait for an inference slot before returning `503` (default `10.0`). |
@@ -122,11 +126,11 @@ Example structured score answer:
 
 Differences to note when running `generative` (for example Gemma 4 E4B):
 
-- Probabilities are normalized from first-token `top_logprobs` prefix matches and are not calibrated; if no token matches any option, the facade falls back to a uniform distribution and logs a warning.
+- Probabilities are normalized from exact first-token `top_logprobs` matches against unambiguous labels (`A`–`T` for `choice`, `0`–`9` for `score`, `yes`/`no` for `noul`) and are not calibrated. If total matched probability coverage is below `CLEF_GENERATIVE_MIN_COVERAGE` (default `0.5`), the facade returns HTTP `502` (`unusable_model_output`) instead of falling back to a uniform distribution.
 - `confidence` is `max(probabilities)` rather than a decision-head confidence score.
 - Option order can affect answers (`CLEF_GENERATIVE_ORDER_AVERAGE=1` averages forward and reversed orders for `choice` and `score`, doubling upstream calls for those types).
-- Each question makes its own upstream call (one semaphore slot per `/v1/systemone` request), so multi-question requests are slower and `usage.input_tokens` is the sum of `prompt_tokens` across calls.
-- Option counts above `CLEF_GENERATIVE_MAX_OPTIONS` (default `20`) return `400` (`too_many_options`).
+- Each question makes its own upstream call (one `inference_semaphore` slot per `/v1/systemone` request, fan-out bounded by `CLEF_GENERATIVE_MAX_PARALLEL_CALLS=4` per request and `CLEF_GENERATIVE_MAX_UPSTREAM_CALLS=8` process-wide), so multi-question requests are slower and `usage.input_tokens` is the sum of `prompt_tokens` across calls.
+- Option counts above `CLEF_GENERATIVE_MAX_OPTIONS` (default `20`, max `26`; `decision` mode allows up to `255` choice options) return `400` (`too_many_options`). Question counts above `CLEF_GENERATIVE_MAX_QUESTIONS` (default `32`) return `400` (`too_many_questions`).
 
 ## Observability and probes
 

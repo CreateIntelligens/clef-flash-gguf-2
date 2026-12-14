@@ -121,13 +121,7 @@ before and after.
    CLEF_GENERATIVE_ORDER_AVERAGE=0
    ```
 
-3. Switch the watchdog to `chat` probe mode before restarting llama, because Gemma's `llama.cpp` server does not expose `/v1/systemone`:
-
-   ```sh
-   sudo systemctl edit clef-flash-watchdog.service
-   # Add under [Service]: Environment=CLEF_LLAMA_PROBE=chat
-   sudo systemctl daemon-reload
-   ```
+3. Confirm the watchdog uses `CLEF_LLAMA_PROBE=auto` (the default; it detects `/v1/systemone` 404 and switches to `chat` + `logprobs` automatically and persists the mode in `state.json`). If you previously pinned `CLEF_LLAMA_PROBE=systemone` in a systemd drop-in, change it to `auto` or `chat` and run `sudo systemctl daemon-reload`.
 
 4. Build the facade image on a new `CLEF_API_TAG` if needed (`docker compose build api`), then apply:
 
@@ -140,18 +134,18 @@ before and after.
 ### Rollback to clef-flash
 
 1. Remove `COMPOSE_FILE` from `.env`, restore `CLEF_MODEL_DIR` and the clef-flash model settings (and clear `CLEF_MODEL_TAG` if overridden).
-2. Switch the watchdog drop-in back to `Environment=CLEF_LLAMA_PROBE=systemone` and run `sudo systemctl daemon-reload`.
+2. If you pinned `CLEF_LLAMA_PROBE=chat` in a watchdog systemd drop-in, switch it back to `auto` or `systemone` and run `sudo systemctl daemon-reload`.
 3. Apply with `docker compose up -d` and verify `/health`, `/v1/systemone`, golden answers, and watchdog `state=ok`.
 
 ### Contract differences (`decision` vs `generative`)
 
 Response field sets remain identical (`model` stays `"clef-flash"`, `choice` has `{type, choice, probabilities, confidence}`, `noul` has `{type, noul}`, `score` has `{type, score, legend, probabilities, confidence}`, `usage` has `{input_tokens, output_tokens: 0}`), but callers should be aware of behavioral differences:
 
-- Uncalibrated token probabilities: probabilities are derived by prefix-matching and normalizing the first generated token's `top_logprobs` rather than from a calibrated decision head. If no token in `top_logprobs` matches any option, the facade falls back to a uniform distribution and logs a warning.
+- Uncalibrated token probabilities & 502 on unusable output: probabilities are derived by exact-matching first-token `top_logprobs` against unambiguous labels (`A`–`T` for `choice`, `0`–`9` for `score`, `yes`/`no` for `noul`) and normalizing, rather than from a calibrated decision head. If total matched probability coverage is below `CLEF_GENERATIVE_MIN_COVERAGE` (default `0.5`, e.g. empty logprobs or refusal), the facade returns HTTP `502` (`unusable_model_output`) instead of a uniform fallback.
 - Confidence definition: `confidence` is `max(probabilities.values())` (highest option probability), not clef-flash's native decision-head confidence.
 - Option order sensitivity: generative models can shift answers when option order changes. Setting `CLEF_GENERATIVE_ORDER_AVERAGE=1` averages forward and reversed option order for `choice` and `score` (`noul` is unaffected), at 2x the upstream calls for those question types.
-- Per-question upstream calls and latency: `decision` evaluates all questions in one forward pass, whereas `generative` sends one `/v1/chat/completions` call per question concurrently via `asyncio.gather` (sharing the `images + STATE` prefix for prompt cache reuse). Multi-question requests are slower and `usage.input_tokens` is the sum of `prompt_tokens` across all calls.
-- Option count limit: `CLEF_GENERATIVE_MAX_OPTIONS` (default `20`) rejects `choice` or `score` questions exceeding the limit with HTTP `400` (`too_many_options`).
+- Per-question upstream calls, fan-out limits, and latency: `decision` evaluates all questions in one forward pass, whereas `generative` sends one `/v1/chat/completions` call per question concurrently (bounded by `CLEF_GENERATIVE_MAX_PARALLEL_CALLS`, default `4` per request, and `CLEF_GENERATIVE_MAX_UPSTREAM_CALLS`, default `8` process-wide; sharing the `images + STATE` prefix for prompt cache reuse). Multi-question requests are slower and `usage.input_tokens` is the sum of `prompt_tokens` across all calls.
+- Option and question count limits: `CLEF_GENERATIVE_MAX_OPTIONS` defaults to `20` (max `26`, using single letters `A`–`Z`; `decision` mode allows up to `255` choice options), returning HTTP `400` (`too_many_options`) when exceeded. `CLEF_GENERATIVE_MAX_QUESTIONS` defaults to `32`, returning HTTP `400` (`too_many_questions`) when exceeded.
 
 ## Rollback
 

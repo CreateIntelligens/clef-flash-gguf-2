@@ -59,17 +59,24 @@ The facade supports two backends selected by `CLEF_BACKEND`:
 
 Behavioral differences under `generative`:
 
-- Probabilities come from first-token `top_logprobs` normalization and are not
-  calibrated like a decision head (unmatched logprobs fall back to a uniform
-  distribution with a stderr warning).
+- Probabilities come from exact-matching first-token `top_logprobs` against
+  unambiguous labels (`A`–`T` for `choice`, `0`–`9` for `score`, `yes`/`no`
+  for `noul`) and are not calibrated like a decision head. When matched
+  probability coverage falls below `CLEF_GENERATIVE_MIN_COVERAGE` (default
+  `0.5`), the facade returns HTTP `502` (`unusable_model_output`) instead of a
+  uniform fallback.
 - `confidence` is `max(probabilities)` rather than a decision-head confidence.
 - Option order can influence answers; `CLEF_GENERATIVE_ORDER_AVERAGE=1` averages
   forward and reversed option order for `choice` and `score` (`noul` unchanged).
 - Multi-question requests issue one upstream call per question concurrently
-  (sharing the `images + STATE` prefix for prompt caching), so they are slower
-  than single-pass decision inference and `usage.input_tokens` sums all calls.
-- `CLEF_GENERATIVE_MAX_OPTIONS` (default `20`) caps options per `choice`/`score`
-  question and returns HTTP `400` (`too_many_options`) when exceeded.
+  (bounded by `CLEF_GENERATIVE_MAX_PARALLEL_CALLS=4` per request and
+  `CLEF_GENERATIVE_MAX_UPSTREAM_CALLS=8` process-wide, sharing the
+  `images + STATE` prefix for prompt caching), so they are slower than
+  single-pass decision inference and `usage.input_tokens` sums all calls.
+- `CLEF_GENERATIVE_MAX_OPTIONS` defaults to `20` (max `26`; `decision` mode
+  supports up to `255` choice options) and returns HTTP `400`
+  (`too_many_options`). `CLEF_GENERATIVE_MAX_QUESTIONS` defaults to `32` and
+  returns HTTP `400` (`too_many_questions`).
 
 See [docs/DEPLOY.md](docs/DEPLOY.md) for switching and rollback steps.
 
