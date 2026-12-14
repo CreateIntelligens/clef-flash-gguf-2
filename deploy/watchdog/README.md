@@ -1,6 +1,6 @@
 # Clef Flash watchdog
 
-每分鐘檢查 llama 的 `/health`，再各打一次 llama 與 API 的推論探針。預設（`CLEF_LLAMA_PROBE=systemone`）兩邊都打 `/v1/systemone`，帶有 `X-Clef-Probe: 1`，並以 HTTP 200 且 JSON 含 `answers` 為成功。當 llama 跑生成式模型（例如 Gemma 4 E4B，沒有 `/v1/systemone`）時，將 `CLEF_LLAMA_PROBE` 改設為 `chat`：llama 直接探針改打 `POST /v1/chat/completions`（簡短 user 訊息、`max_tokens: 1`、`chat_template_kwargs.enable_thinking: false`，以 HTTP 200 且 `choices` 非空為成功），API 探針仍打 `/v1/systemone` 驗證轉接層。兩種模式都共用相同的「載入中」（HTTP 503 載入訊息）判定。經 API 的探針帶有 `X-Clef-Probe: 1`（facade 會分流計數）。watchdog 以 root 執行，Telegraf 只讀結果檔。
+每分鐘檢查 llama 的 `/health`，再各打一次 llama 與 API 的推論探針。`CLEF_LLAMA_PROBE` 預設為 `auto`：先對 llama 打 `/v1/systemone`，若回 404（例如 Gemma 4 E4B 等生成式模型）即改打 `POST /v1/chat/completions`（簡短 user 訊息、`max_tokens: 1`、`logprobs: true`、`top_logprobs: 5`、`chat_template_kwargs.enable_thinking: false`，以 HTTP 200 且 `choices` 與 `top_logprobs` 皆非空為成功），並將偵測結果記在 `state.json` 供後續輪次直接使用；也可明確鎖定為 `systemone` 或 `chat`。API 探針一律打 `/v1/systemone`（帶 `X-Clef-Probe: 1`），並嚴格檢查 `answers.route.choice` 屬於 smoke criteria 選項且 `answers.urgent.noul` 為 0–1 有限數值。兩種模式共用相同的「載入中」（HTTP 503 載入訊息）判定。watchdog 以 root 執行，Telegraf 只讀結果檔。
 
 ## 安裝與試跑
 
@@ -53,7 +53,7 @@ sudo systemctl edit clef-flash-watchdog.service
 ```ini
 [Service]
 Environment=CLEF_WATCHDOG_DRY_RUN=0
-# 若後端改跑 Gemma 等生成式模型，另加：
+# 預設 CLEF_LLAMA_PROBE=auto 會自動偵測 systemone / chat；如需手動鎖定可加：
 # Environment=CLEF_LLAMA_PROBE=chat
 ```
 

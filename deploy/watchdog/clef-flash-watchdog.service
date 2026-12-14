@@ -19,6 +19,6 @@ Environment=CLEF_RESTART_COOLDOWN_SECONDS=900
 Environment=CLEF_RESTART_LIMIT_24H=3
 Environment=CLEF_STARTUP_GRACE_SECONDS=900
 Environment=CLEF_MAX_LOADING_SECONDS=1200
-# systemone for clef-flash; set chat when llama runs a generative model (e.g. Gemma).
-Environment=CLEF_LLAMA_PROBE=systemone
+# auto detects /v1/systemone vs /v1/chat/completions; can also be pinned to systemone or chat.
+Environment=CLEF_LLAMA_PROBE=auto
 ExecStart=/usr/bin/python3 /usr/local/bin/clef_flash_watchdog.py

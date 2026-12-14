@@ -14,7 +14,48 @@ import clef_flash_watchdog as watchdog
 
 LLAMA_ID = "a" * 64
 API_ID = "b" * 64
-SUCCESS = watchdog.Probe(200, b'{"answers":{}}', 10.25)
+SUCCESS = watchdog.Probe(
+    200,
+    json.dumps(
+        {
+            "model": "clef-flash",
+            "answers": {
+                "route": {
+                    "type": "choice",
+                    "choice": "billing",
+                    "probabilities": {"billing": 0.9, "technical": 0.05, "support": 0.05},
+                    "confidence": 0.9,
+                },
+                "urgent": {"type": "noul", "noul": 0.7},
+            },
+            "usage": {"input_tokens": 60, "output_tokens": 0},
+        }
+    ).encode(),
+    10.25,
+)
+CHAT_SUCCESS = watchdog.Probe(
+    200,
+    json.dumps(
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "logprobs": {
+                        "content": [
+                            {
+                                "token": "ok",
+                                "logprob": -0.05,
+                                "top_logprobs": [{"token": "ok", "logprob": -0.05}],
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+    ).encode(),
+    12.0,
+)
 OFFLINE = watchdog.Probe(None, b"", 5_000.0)
 LOADING = watchdog.Probe(503, b'{"error":{"message":"Loading model"}}', 3.5)
 API_ERROR = watchdog.Probe(500, b'{"error":"inference failed"}', 9.0)
@@ -36,6 +77,7 @@ class Sandbox:
         self.now = 1_800_000_000
         self.llama = SUCCESS
         self.llama_inference = SUCCESS
+        self.llama_chat = CHAT_SUCCESS
         self.api = SUCCESS
         self.slots = SLOTS
         self.started = {"clef-flash-service": self.now - 1800, "clef-flash-api": self.now - 1800}
@@ -78,7 +120,7 @@ class Sandbox:
         return {
             f"{self.config.llama_url}/health": self.llama,
             f"{self.config.llama_url}/v1/systemone": self.llama_inference,
-            f"{self.config.llama_url}/v1/chat/completions": self.llama_inference,
+            f"{self.config.llama_url}/v1/chat/completions": self.llama_chat,
             f"{self.config.api_url}/v1/systemone": self.api,
             f"{self.config.llama_url}/slots": self.slots,
         }[url]
@@ -499,15 +541,15 @@ def test_overlapping_run_skips_probes(rig, monkeypatch, capsys):
 
 def test_chat_probe_mode_success(rig, capsys):
     rig.config = replace(rig.config, llama_probe="chat")
-    rig.llama_inference = watchdog.Probe(
-        200, b'{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}]}', 12.0
-    )
+    rig.llama_chat = CHAT_SUCCESS
     rig.tick()
     assert "state=ok" in capsys.readouterr().out
     assert "llama_inference_ok=true" in rig.metrics
     assert rig.probes[1][0] == f"{rig.config.llama_url}/v1/chat/completions"
     sent = json.loads(rig.probes[1][2])
     assert sent["max_tokens"] == 1
+    assert sent["logprobs"] is True
+    assert sent["top_logprobs"] == 5
     assert sent["chat_template_kwargs"] == {"enable_thinking": False}
     assert sent["messages"][0]["role"] == "user"
     assert rig.probes[2][0] == f"{rig.config.api_url}/v1/systemone"
@@ -515,7 +557,7 @@ def test_chat_probe_mode_success(rig, capsys):
 
 def test_chat_probe_mode_loading(rig, capsys):
     rig.config = replace(rig.config, dry_run=False, failure_threshold=1, llama_probe="chat")
-    rig.llama_inference = watchdog.Probe(503, b'{"error":{"message":"Loading model"}}', 5.0)
+    rig.llama_chat = watchdog.Probe(503, b'{"error":{"message":"Loading model"}}', 5.0)
     rig.api = watchdog.Probe(503, b'{"error":{"message":"Loading model"}}', 6.0)
     rig.tick()
     assert "state=loading" in capsys.readouterr().out
@@ -526,7 +568,7 @@ def test_chat_probe_mode_loading(rig, capsys):
 def test_chat_probe_mode_failure_triggers_llama_restart(rig, capsys):
     rig.config = replace(rig.config, dry_run=False, failure_threshold=1, llama_probe="chat")
     # Empty choices list must fail chat probe
-    rig.llama_inference = watchdog.Probe(200, b'{"choices":[]}', 10.0)
+    rig.llama_chat = watchdog.Probe(200, b'{"choices":[]}', 10.0)
     rig.tick()
     out = capsys.readouterr().out
     assert "state=llama_fail" in out
@@ -534,16 +576,82 @@ def test_chat_probe_mode_failure_triggers_llama_restart(rig, capsys):
     assert rig.restarts == [LLAMA_ID]
 
 
+def test_chat_probe_without_logprobs_fails(rig, capsys):
+    rig.config = replace(rig.config, llama_probe="chat")
+    rig.llama_chat = watchdog.Probe(
+        200, b'{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}]}', 9.0
+    )
+    rig.tick()
+    assert "state=llama_fail" in capsys.readouterr().out
+    assert "llama_inference_ok=false" in rig.metrics
+
+    # Empty top_logprobs list must also fail
+    rig.llama_chat = watchdog.Probe(
+        200,
+        b'{"choices":[{"logprobs":{"content":[{"token":"ok","logprob":-0.1,"top_logprobs":[]}]}}]}',
+        9.0,
+    )
+    rig.tick()
+    assert "state=llama_fail" in capsys.readouterr().out
+
+
 def test_chat_probe_mode_http_error_fails(rig, capsys):
     rig.config = replace(rig.config, llama_probe="chat")
-    rig.llama_inference = watchdog.Probe(404, b'{"error":"not found"}', 8.0)
+    rig.llama_chat = watchdog.Probe(404, b'{"error":"not found"}', 8.0)
     rig.tick()
     assert "state=llama_fail" in capsys.readouterr().out
     assert "llama_inference_ok=false" in rig.metrics
 
 
+def test_auto_probe_mode_detects_gemma_404_and_persists_chat_mode(rig, capsys):
+    assert rig.config.llama_probe == "auto"
+    rig.llama_inference = watchdog.Probe(404, b'{"error":{"code":404,"message":"File Not Found"}}', 2.0)
+    rig.llama_chat = CHAT_SUCCESS
+
+    # Round 1: tries /v1/systemone -> 404 -> falls back to /v1/chat/completions -> ok & persists
+    rig.tick()
+    assert "state=ok" in capsys.readouterr().out
+    assert "llama_inference_ok=true" in rig.metrics
+    assert rig.state.llama_probe == "chat"
+    assert [url for url, _, _ in rig.probes[:4]] == [
+        f"{rig.config.llama_url}/health",
+        f"{rig.config.llama_url}/v1/systemone",
+        f"{rig.config.llama_url}/v1/chat/completions",
+        f"{rig.config.api_url}/v1/systemone",
+    ]
+
+    # Round 2: uses persisted chat mode directly without calling /v1/systemone
+    rig.probes.clear()
+    rig.tick()
+    assert "state=ok" in capsys.readouterr().out
+    assert [url for url, _, _ in rig.probes[:3]] == [
+        f"{rig.config.llama_url}/health",
+        f"{rig.config.llama_url}/v1/chat/completions",
+        f"{rig.config.api_url}/v1/systemone",
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_body",
+    [
+        b'{"answers":{}}',
+        b'{"answers":{"route":{"choice":"unknown_team"},"urgent":{"noul":0.5}}}',
+        b'{"answers":{"route":{"choice":"billing"},"urgent":{"noul":1.5}}}',
+        b'{"answers":{"route":{"choice":"billing"},"urgent":{"noul":-0.1}}}',
+        b'{"answers":{"route":{"choice":"billing"},"urgent":{"noul":true}}}',
+        b'{"answers":{"route":{"choice":"billing"},"urgent":{"noul":"0.5"}}}',
+    ],
+)
+def test_api_probe_rejects_invalid_answer_structure(rig, capsys, bad_body):
+    rig.api = watchdog.Probe(200, bad_body, 8.0)
+    rig.tick()
+    assert "state=api_fail" in capsys.readouterr().out
+
+
 def test_config_from_env_llama_probe(monkeypatch):
     monkeypatch.delenv("CLEF_LLAMA_PROBE", raising=False)
+    assert watchdog.Config.from_env().llama_probe == "auto"
+    monkeypatch.setenv("CLEF_LLAMA_PROBE", "systemone")
     assert watchdog.Config.from_env().llama_probe == "systemone"
     monkeypatch.setenv("CLEF_LLAMA_PROBE", "chat")
     assert watchdog.Config.from_env().llama_probe == "chat"
