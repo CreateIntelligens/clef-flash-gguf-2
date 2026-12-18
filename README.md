@@ -1,18 +1,18 @@
-# Clef-Flash Decision API
+# llm-gateway
 
-This repository documents the primary production Decision API. The public API
-is exposed through the external hostname `https://clef.create360.ai`.
-
-The production containers run on a private host; clients use only the public
-hostname.
+自架 LLM 服務入口：聊天與決策。對外網址 `https://llm.create360.ai`（Cloudflare Tunnel），
+目前部署在 gb10，設定在 [`deploy/gb10/`](deploy/gb10/)；內網呼叫端請打 `http://10.9.0.37:8890`。
 
 ## Public API
 
-- Swagger: https://clef.create360.ai/docs
-- ReDoc: https://clef.create360.ai/redoc
-- OpenAPI: https://clef.create360.ai/openapi.json
-- Health: https://clef.create360.ai/health
-- Inference: POST https://clef.create360.ai/v1/systemone
+- Chat: POST https://llm.create360.ai/v1/chat/completions（OpenAI 格式，支援 `stream`）
+- Decision: POST https://llm.create360.ai/v1/decision（舊路徑 `/v1/systemone` 保留）
+- Swagger／ReDoc／OpenAPI（決策端點）: `/docs`、`/redoc`、`/openapi.json`
+- Health: https://llm.create360.ai/health
+
+決策端點由 `clef-flash-api/` 的 facade 提供：背後可以是 Clef-Flash 決策模型，或一般生成式模型
+（讀第一個 token 的機率）。以下是原本 Clef-Flash 部署（`clef.create360.ai`，已停用）的說明，
+決策的請求與回應格式不變。
 
 Inference requires an API key, sent as `Authorization: Bearer <key>` or
 `X-API-Key: <key>`. Requests without a valid key get `401`. The health and
