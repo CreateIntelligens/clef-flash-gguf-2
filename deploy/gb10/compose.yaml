@@ -36,6 +36,10 @@ services:
       TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:-}
     depends_on: [nginx]
     profiles: [tunnel]
+    # nginx 只信任這個 IP 帶來的 CF-Connecting-IP，改這裡要一起改 nginx/llm.conf
+    networks:
+      default:
+        ipv4_address: 172.20.0.10
     logging: *logging
 
   decision:
@@ -61,7 +65,7 @@ services:
     logging: *logging
 
 networks:
-  # nginx 的 set_real_ip_from 依這個網段信任 cloudflared，改這裡要一起改 nginx/llm.conf
+  # 固定網段，讓 cloudflared 的 IP 固定（nginx set_real_ip_from 用）
   default:
     ipam:
       config:
