@@ -1,0 +1,75 @@
+# llm-gateway：gb10 上一個 Gemma 4 E4B，對外提供聊天與決策兩種端點。
+# 模型本身是 ~/ollama-gemma4-e4b-api 的 gemma4-e4b-llm（音檔審核也用它），這裡只加 nginx 與決策 facade，
+# 接到它的網路上；所以三種用途共用同一份顯存。
+# facade 程式在本 repo 的 clef-flash-api/，generative 模式。
+
+name: llm-gateway
+
+services:
+  nginx:
+    container_name: llm-gateway-nginx
+    image: nginx:1.31.9-alpine
+    restart: unless-stopped
+    # 唯一的主機埠；對外由 Cloudflare 轉進來
+    ports:
+      - "${LLM_GATEWAY_PORT:-8890}:8080"
+    volumes:
+      - ./nginx/llm.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./secrets/bearer.map:/etc/nginx/keys/bearer.map:ro
+      - ./secrets/header.map:/etc/nginx/keys/header.map:ro
+    networks: [default, model]
+    depends_on: [decision]
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: 50m
+        max-file: "3"
+
+  # 對外入口：Cloudflare Tunnel 往外連，不用開對外埠；llm.create360.ai 的公開主機名稱
+  # 在 Cloudflare 那邊設成 http://llm-gateway-nginx:8080。權杖放 .env 的 CF_TUNNEL_TOKEN（不進版控）。
+  cloudflared:
+    container_name: llm-gateway-cloudflared
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:-}
+    depends_on: [nginx]
+    profiles: [tunnel]
+    # nginx 只信任這個 IP 帶來的 CF-Connecting-IP，改這裡要一起改 nginx/llm.conf
+    networks:
+      default:
+        ipv4_address: 172.20.0.10
+    logging: *logging
+
+  decision:
+    container_name: llm-gateway-decision
+    image: local/llm-decision:${DECISION_TAG:-clef-model-tag}
+    build:
+      context: ../../clef-flash-api
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      LLAMA_SERVER_URL: http://gemma4-e4b-llm:8080
+      CLEF_BACKEND: generative
+      CLEF_MODEL_TAG: gemma-4-e4b
+      HOST_NAME: gb10
+      CLEF_GENERATIVE_ORDER_AVERAGE: "0"
+      CLEF_GENERATIVE_TOP_N: "20"
+      CLEF_GENERATIVE_MAX_OPTIONS: "20"
+      CLEF_GENERATIVE_MIN_COVERAGE: "0.5"
+      CLEF_GENERATIVE_MAX_PARALLEL_CALLS: "4"
+      CLEF_GENERATIVE_MAX_UPSTREAM_CALLS: "8"
+      CLEF_GENERATIVE_MAX_QUESTIONS: "32"
+    networks: [model]
+    logging: *logging
+
+networks:
+  # 固定網段，讓 cloudflared 的 IP 固定（nginx set_real_ip_from 用）
+  default:
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+  model:
+    external: true
+    name: ollama-gemma4-e4b-api_default
