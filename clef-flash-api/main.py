@@ -451,9 +451,11 @@ Question = Annotated[
 
 
 class SystemOneRequest(PublicModel):
-    model: Literal["clef-flash"] = Field(
-        default="clef-flash",
-        description="Model identifier. The service has Clef-Flash loaded.",
+    # Callers used to send "clef-flash"; any value is accepted and ignored. The
+    # response reports the model actually loaded (CLEF_MODEL_TAG).
+    model: str | None = Field(
+        default=None,
+        description="Ignored. The response reports the loaded model.",
     )
     state: StateValue = Field(
         description="State to evaluate: string, object, array, or null."
@@ -1343,6 +1345,9 @@ async def systemone(
                         max_parallel_calls=max_parallel_calls,
                         upstream_semaphore=upstream_semaphore,
                     )
+                    gen_result["model"] = getattr(
+                        request.app.state, "model_tag", CLEF_MODEL_TAG
+                    )
                     response = JSONResponse(
                         content=gen_result, status_code=200, background=background_tasks
                     )
@@ -1402,7 +1407,7 @@ async def systemone(
                     status_code=502,
                     background=background_tasks,
                 )
-            result["model"] = "clef-flash"
+            result["model"] = getattr(request.app.state, "model_tag", CLEF_MODEL_TAG)
 
         out_status = upstream.status_code
         err_text = upstream.text if not upstream.is_success else ""

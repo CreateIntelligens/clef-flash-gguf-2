@@ -139,7 +139,7 @@ before and after.
 
 ### Contract differences (`decision` vs `generative`)
 
-Response field sets remain identical (`model` stays `"clef-flash"`, `choice` has `{type, choice, probabilities, confidence}`, `noul` has `{type, noul}`, `score` has `{type, score, legend, probabilities, confidence}`, `usage` has `{input_tokens, output_tokens: 0}`), but callers should be aware of behavioral differences:
+The response `model` reports `CLEF_MODEL_TAG` (for example `"gemma-4-e4b"`); the request `model` field accepts any value and is ignored. Other response field sets remain identical (`choice` has `{type, choice, probabilities, confidence}`, `noul` has `{type, noul}`, `score` has `{type, score, legend, probabilities, confidence}`, `usage` has `{input_tokens, output_tokens: 0}`), but callers should be aware of behavioral differences:
 
 - Uncalibrated token probabilities & 502 on unusable output: probabilities are derived by exact-matching first-token `top_logprobs` against unambiguous labels (`A`–`T` for `choice`, `0`–`9` for `score`, `yes`/`no` for `noul`) and normalizing, rather than from a calibrated decision head. If total matched probability coverage is below `CLEF_GENERATIVE_MIN_COVERAGE` (default `0.5`, e.g. empty logprobs or refusal), the facade returns HTTP `502` (`unusable_model_output`) instead of a uniform fallback.
 - Confidence definition: `confidence` is `max(probabilities.values())` (highest option probability), not clef-flash's native decision-head confidence.
