@@ -77,7 +77,7 @@ class MainContractTests(unittest.TestCase):
         self.assertEqual(telemetry.call_args.kwargs["status_code"], 200)
 
     def test_request_model_field_is_ignored_and_response_reports_loaded_model(self):
-        for sent in ("gemma-4-e4b", "anything-else"):
+        for sent in ("gemma-4-e4b", "anything-else", {}, [], 1):
             with patch.object(api, "record_telemetry", new_callable=AsyncMock):
                 with TestClient(api.app) as client:
                     api.app.state.model_tag = "local-tag"

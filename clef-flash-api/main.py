@@ -453,7 +453,7 @@ Question = Annotated[
 class SystemOneRequest(PublicModel):
     # Callers used to send "clef-flash"; any value is accepted and ignored. The
     # response reports the model actually loaded (CLEF_MODEL_TAG).
-    model: str | None = Field(
+    model: Any = Field(
         default=None,
         description="Ignored. The response reports the loaded model.",
     )
