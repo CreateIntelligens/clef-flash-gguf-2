@@ -76,6 +76,17 @@ class MainContractTests(unittest.TestCase):
         self.assertIsNotNone(telemetry.call_args.kwargs["telemetry_client"])
         self.assertEqual(telemetry.call_args.kwargs["status_code"], 200)
 
+    def test_request_model_field_is_ignored_and_response_reports_loaded_model(self):
+        for sent in ("gemma-4-e4b", "anything-else", {}, [], 1):
+            with patch.object(api, "record_telemetry", new_callable=AsyncMock):
+                with TestClient(api.app) as client:
+                    api.app.state.model_tag = "local-tag"
+                    post_mock = AsyncMock(return_value=httpx.Response(200, json=RESULT))
+                    with patch.object(api.app.state.http, "post", post_mock):
+                        resp = client.post("/v1/systemone", json={**STRUCTURED, "model": sent})
+            self.assertEqual(resp.status_code, 200, resp.text)
+            self.assertEqual(resp.json()["model"], "local-tag")
+
     def test_physical_batch_overflow_maps_500_to_400(self):
         err_payload = {
             "error": {
@@ -516,7 +527,8 @@ class MainContractTests(unittest.TestCase):
 
     def test_validation_error_with_lone_surrogate_returns_422_not_500(self):
         raw_body = (
-            '{"model":"wrong\\ud83d","state":"ok","questions":{"q":{"type":"noul"}}}'
+            # model is no longer validated, so put the lone surrogate in a field that is
+            '{"state":"ok","questions":{"q":{"type":"wrong\\ud83d"}}}'
         ).encode("utf-8")
         with TestClient(api.app, raise_server_exceptions=False) as client:
             resp = client.post(
@@ -1259,8 +1271,8 @@ class GenerativeBackendTests(unittest.TestCase):
                     api.app.state.http = old_http
 
         self.assertEqual(resp.status_code, 200, resp.text)
-        # HTTP response model stays "clef-flash"
-        self.assertEqual(resp.json()["model"], "clef-flash")
+        # The response names the model actually loaded, not the old Clef-Flash id
+        self.assertEqual(resp.json()["model"], "gemma-4-e4b")
         # Telemetry sent once with CLEF_MODEL_TAG
         tel_mock.assert_awaited_once()
         line = tel_mock.call_args.kwargs["content"].decode("utf-8")
